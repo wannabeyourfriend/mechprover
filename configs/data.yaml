@@ -1,0 +1,29 @@
+# P1 cleaning pipeline settings; paths are relative to the repository root.
+bundle_root: .raw/absynth-cleaned-full-20261204
+output_dir: outputs/clean
+version: v1
+
+expected_paths: 19687
+workers: 8
+# State length is counted with the policy model's own tokenizer.
+tokenizer: Qwen/Qwen3.5-4B
+
+# Partitions and frozen splits to process: only validation/test from isolated; reserved and
+# isolated train are never touched.
+use:
+  priority: [train]
+  review: [train]
+  isolated: [validation, test]
+
+# Step 8 filters; state tokens = tokens of the render() text under the tokenizer above.
+filter:
+  max_state_tokens: 6000
+  flag_events_at_least: 10
+  flag_families: [保护, 去保护]
+
+# dev: whole extended_group units drawn from priority.
+dev_fraction: 0.05
+seed: 0
+
+# FukuyamaBench reactions for the leakage audit.
+fukuyama_dir: .refs/ReactionMechanismReasoning/fukuyama_bench/mechanisms

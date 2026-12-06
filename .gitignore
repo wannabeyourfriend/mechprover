@@ -1,0 +1,16 @@
+# Reference clones, raw data and scratch work never enter the repository.
+.refs/
+.raw/
+.work/
+.venv*/
+__pycache__/
+*.pyc
+.env
+.env.*
+!.env.example
+outputs/
+jobs/
+# Generated Harbor tasks contain ABSynth-derived data: private Hugging Face repos only.
+datasets/
+wandb/
+.DS_Store

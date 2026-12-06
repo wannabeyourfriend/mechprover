@@ -1,0 +1,31 @@
+schema_version = "1.4"
+# umr step writes only accepted steps to the route file; the verifier container receives only this file.
+artifacts = ["/app/route.json"]
+
+[task]
+name = "mechprover/umr-gym__{{task_id}}"
+description = "Reconstruct the mechanism of a recorded reaction with the UMR executor."
+keywords = ["chemistry", "reaction-mechanism", "umr", "absynth"]
+
+[metadata]
+split = "{{split}}"
+reaction_name = {{name_toml}}
+path_key = "{{path_key}}"
+extended_group = {{extended_group}}
+reference_events = {{n_events}}
+source_family = {{source_family}}
+stereo_required = {{stereo_required}}
+presumed_material = {{presumed_material}}
+
+[agent]
+timeout_sec = 1800.0
+
+[verifier]
+environment_mode = "separate"
+timeout_sec = 300.0
+
+[environment]
+build_timeout_sec = 600.0
+cpus = 1
+memory_mb = 2048
+network_mode = "{{network_mode}}"

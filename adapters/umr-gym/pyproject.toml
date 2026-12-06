@@ -1,0 +1,20 @@
+[project]
+name = "harbor-umr-gym-adapter"
+version = "0.1.0"
+description = "Harbor adapter that writes UMR-Gym tasks from the P1 task table"
+readme = "README.md"
+authors = [
+    { name = "zixuan-alex-wang", email = "zixuan.alex.wang@outlook.com" }
+]
+requires-python = ">=3.12"
+dependencies = []
+
+[project.scripts]
+umr-gym = "umr_gym.main:main"
+
+[build-system]
+requires = ["uv_build>=0.9.7,<0.10.0"]
+build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "umr_gym"

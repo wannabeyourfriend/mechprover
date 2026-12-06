@@ -1,0 +1,37 @@
+[project]
+name = "mechprover"
+version = "0.1.0"
+description = "UMR-Gym tasks and the MechProver training pipeline"
+requires-python = ">=3.12,<3.13"
+# Same pins as UMR-Language's requirements.txt; the task image installs only this group.
+dependencies = [
+    "rdkit==2026.9.1",
+    "pydantic==2.12.4",
+    "numpy>=2,<3",
+]
+
+[project.optional-dependencies]
+data = [
+    "huggingface-hub>=2.6.0",
+    "pandas>=2.2",
+    "pyarrow>=18",
+    "pyyaml>=6",
+    "tokenizers>=0.23.3",
+]
+
+[project.scripts]
+umr = "mechprover.env.tool:main"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mechprover"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "--basetemp=.work/pytest"

@@ -1,0 +1,9 @@
+# The base image needs only the UMR-Language and mechprover sources.
+*
+!pyproject.toml
+!src/mechprover/**
+!.refs/UMR-Language/umr.py
+!.refs/UMR-Language/src/**
+!.refs/UMR-Language/LICENSE
+!.refs/UMR-Language/NOTICE.md
+**/__pycache__
