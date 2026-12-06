@@ -23,12 +23,11 @@ def withheld_note(withheld: pd.DataFrame | None) -> str:
         return ""
     sizes = ", ".join(f"`{s}` ({n} paths)" for s, n in withheld.split.value_counts().reindex(
         [s for s in SPLIT_ORDER if s in set(withheld.split)]).items())
-    return (f"\nThis copy holds the train side only. The held-out splits {sizes} come from the `isolated` partition "
-            "and are excluded from this repository.\n")
+    return f"\nThe splits {sizes} are kept in a separate private repository and are not included here.\n"
 
 
 def write_card(out: Path, cfg: dict, log_rows: list[dict], kept: pd.DataFrame,
-               withheld: pd.DataFrame | None = None) -> None:
+               withheld: pd.DataFrame | None = None, title: str = "UMR-Gym native data") -> None:
     """Dataset card: counts per step, split sizes, presumed-material and review caveats, license."""
     steps = pd.DataFrame([{"step": r["step"], "rows in": r["rows_in"], "rows out": r["rows_out"],
                            "drops": "; ".join(f"{k} {v}" for k, v in r["drops"].items()) or "none"}
@@ -55,7 +54,7 @@ configs:
   data_files: tasks.jsonl.gz
 ---
 
-# UMR-Gym native data, {cfg['version']}
+# {title}, {cfg['version']}
 
 Known-product mechanism reconstruction tasks built from the ABSynth-UMR bundle
 (`{cfg['bundle_root']}`). Every kept path replays with the bundled executor (formal pass, recorded product
