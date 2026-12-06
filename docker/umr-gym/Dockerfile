@@ -1,5 +1,6 @@
 # Shared UMR-Gym base image: Python, RDKit, the pinned UMR executor and the umr tool.
-# Build context is the repository root: bash scripts/ops/build_image.sh
+# Build context is the repository root: bash scripts/ops/build_image.sh (Docker),
+# or python -m umr_gym.e2b build-template in adapters/umr-gym (E2B template of the same name).
 FROM python:3.12-slim
 
 # Optional Debian mirror (deb.debian.org returns 502 on some networks); empty uses the default.
@@ -25,5 +26,7 @@ RUN pip install --no-cache-dir --no-deps /opt/mechprover \
     && python -c "from umr import VERSIONS; import mechprover.env.verifier" \
     && umr --help > /dev/null
 
+# Explicit so the E2B template built from this file runs as root too (E2B's default user is `user`).
+USER root
 ENV UMR_WORKDIR=/app
 WORKDIR /app

@@ -108,8 +108,12 @@ class UMRGymAdapter:
         for path in target.rglob("*"):
             if path.is_file():
                 path.write_text(fill(path.read_text(), values))
+        # Start state and known product only; the reference route stays in tests/.
+        environment = target / "environment"
+        environment.mkdir()
         task = {"task_id": row["task_id"], "start": row["start"], "product_smiles": row["product_smiles"]}
-        (target / "environment" / "task.json").write_text(json.dumps(task))
+        (environment / "task.json").write_text(json.dumps(task))
+        (environment / "route.json").write_text(json.dumps({"steps": []}))
         reference = {"start": row["start"], "product_smiles": row["product_smiles"],
                      "intermediates": row["intermediates"]}
         (target / "tests" / "reference.json").write_text(json.dumps(reference))

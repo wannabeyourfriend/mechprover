@@ -1,8 +1,11 @@
 # The base image needs only the UMR-Language and mechprover sources.
 *
 !pyproject.toml
+# The directories themselves too: the E2B template builder skips a COPY source whose own path is excluded.
+!src/mechprover
 !src/mechprover/**
 !.refs/UMR-Language/umr.py
+!.refs/UMR-Language/src
 !.refs/UMR-Language/src/**
 !.refs/UMR-Language/LICENSE
 !.refs/UMR-Language/NOTICE.md

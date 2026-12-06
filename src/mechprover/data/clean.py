@@ -265,7 +265,8 @@ def main() -> None:
     too_long = alive & (paths.state_tokens_max > cfg["filter"]["max_state_tokens"])
     paths.loc[too_long, "drop_reason"] = "state_exceeds_token_budget"
     paths["long_route"] = paths.n_events >= cfg["filter"]["flag_events_at_least"]
-    paths["protection_family"] = paths.source_family.isin(cfg["filter"]["flag_families"])
+    paths["protection_family"] = paths.source_family.isin(
+        [bundle.SOURCE_FAMILY[name] for name in cfg["filter"]["flag_families"]])
     kept = paths.drop_reason.isna()
     log.step("filter", int(alive.sum()), int(kept.sum()), Counter({"state_exceeds_token_budget": int(too_long.sum())}),
              flagged_long_route=int((kept & paths.long_route).sum()),

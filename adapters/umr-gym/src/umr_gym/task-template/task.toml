@@ -24,7 +24,11 @@ timeout_sec = 1800.0
 environment_mode = "separate"
 timeout_sec = 300.0
 
+# Every task runs the shared base image. Harbor uploads environment/ (task.json, empty route.json) to /app at
+# start. On E2B, pass --ek prebuilt_template_id=<the E2B template of this image>.
 [environment]
+docker_image = "{{image}}"
+workdir = "/app"
 build_timeout_sec = 600.0
 cpus = 1
 memory_mb = 2048

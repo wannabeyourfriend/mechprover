@@ -9,6 +9,11 @@ from mechprover.data import bundle
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def pytest_configure(config):
+    # --basetemp (pyproject.toml) lives in the git-ignored scratch dir, which may have been cleaned.
+    (ROOT / ".work").mkdir(exist_ok=True)
+
+
 @pytest.fixture(scope="session")
 def config():
     return yaml.safe_load((ROOT / "configs" / "data.yaml").read_text())

@@ -18,7 +18,17 @@ def table(frame: pd.DataFrame) -> str:
     return "\n".join([head, rule] + ["| " + " | ".join(str(v) for v in row) + " |" for row in frame.itertuples(index=False)])
 
 
-def write_card(out: Path, cfg: dict, log_rows: list[dict], kept: pd.DataFrame) -> None:
+def withheld_note(withheld: pd.DataFrame | None) -> str:
+    if withheld is None or withheld.empty:
+        return ""
+    sizes = ", ".join(f"`{s}` ({n} paths)" for s, n in withheld.split.value_counts().reindex(
+        [s for s in SPLIT_ORDER if s in set(withheld.split)]).items())
+    return (f"\nThis copy holds the train side only. The held-out splits {sizes} come from the `isolated` partition "
+            "and are excluded from this repository.\n")
+
+
+def write_card(out: Path, cfg: dict, log_rows: list[dict], kept: pd.DataFrame,
+               withheld: pd.DataFrame | None = None) -> None:
     """Dataset card: counts per step, split sizes, presumed-material and review caveats, license."""
     steps = pd.DataFrame([{"step": r["step"], "rows in": r["rows_in"], "rows out": r["rows_out"],
                            "drops": "; ".join(f"{k} {v}" for k, v in r["drops"].items()) or "none"}
@@ -33,14 +43,25 @@ def write_card(out: Path, cfg: dict, log_rows: list[dict], kept: pd.DataFrame) -
     splits["presumed_share"] = splits.presumed_share.map("{:.1%}".format)
     splits["use"] = splits.split.map(SPLIT_USE)
     audit = next(r for r in log_rows if r["step"] == "leakage_audit")
-    lengths = kept.n_events.value_counts().sort_index()
-    text = f"""# UMR-Gym native data, {cfg['version']}
+    lengths = kept.n_events.astype(int).value_counts().sort_index()
+    text = f"""---
+license: other
+configs:
+- config_name: paths
+  data_files: paths.parquet
+- config_name: states
+  data_files: states.parquet
+- config_name: tasks
+  data_files: tasks.jsonl.gz
+---
 
-Known-product mechanism reconstruction tasks built from the ABSynth-UMR collaboration bundle
+# UMR-Gym native data, {cfg['version']}
+
+Known-product mechanism reconstruction tasks built from the ABSynth-UMR bundle
 (`{cfg['bundle_root']}`). Every kept path replays with the bundled executor (formal pass, recorded product
 reached, mapped inventory matches), replays again as agent steps through the `umr` tool to the same
 intermediates, and earns the full verifier reward when its own steps are submitted.
-
+{withheld_note(withheld)}
 ## Counts after each step
 
 {table(steps)}

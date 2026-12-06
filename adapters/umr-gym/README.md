@@ -16,10 +16,11 @@ The tasks come from the ABSynth-UMR bundle after the cleaning pipeline in `src/m
 
 ```
 datasets/umr-gym/<task_id>/
-  task.toml               separate verifier; artifact /app/route.json
+  task.toml               separate verifier; artifact /app/route.json;
+                          docker_image = "umr-gym-base:<version>", workdir = "/app"
   instruction.md          reaction, starting inventory, phases, umr manual, budget, scoring
-  environment/Dockerfile  FROM umr-gym-base:<version>; COPY task.json
-  environment/task.json   start document and product only
+  environment/task.json   start document and product only (uploaded to /app at start)
+  environment/route.json  {"steps": []}
   solution/solve.sh       reference steps as umr step commands
   tests/test.sh           python -m mechprover.env.verifier
   tests/reference.json    reference intermediates (verifier container only)
@@ -31,19 +32,22 @@ the product, and the fraction of reference intermediates matched in order), toge
 
 ## Usage
 
+`harbor` below is the Harbor 0.28.0 pinned in this package (`uv sync`), not a global install. Job names
+follow `<yyyymmdd>_<dataset>_<agent>[-<model>]_<env>_k<attempts>[_<tag>]` (instruction.md, Section 9).
+
 ```bash
-# from the repository root: build the shared image once
+# from the repository root: build the shared image once (Docker backend)
 DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn bash scripts/ops/build_image.sh
 
 # generate tasks from the P1 task table
-cd adapters/umr-gym
-uv run python -m umr_gym.main --splits train --limit 50 --seed 0 --network-mode public \
-  --output-dir ../../datasets/umr-gym-pilot
+cd adapters/umr-gym && uv sync
+uv run python -m umr_gym.main --splits train --limit 50 --seed 0 --output-dir ../../datasets/umr-gym-pilot
 
-# validate with the oracle and the no-op agent
-cd ../..
-harbor run -p datasets/umr-gym-pilot -a oracle -e docker -n 8 -k 5 -o jobs --job-name pilot-oracle-k5
-harbor run -p datasets/umr-gym-pilot -a nop -e docker -n 8 -o jobs --job-name pilot-nop
+# validate with the oracle and the no-op agent (Docker; for E2B see below)
+uv run harbor run -p ../../datasets/umr-gym-pilot -a oracle -k 5 -n 8 -e docker -o ../../jobs \
+  --job-name 20261207_umr-gym-pilot_oracle_docker_k5
+uv run harbor run -p ../../datasets/umr-gym-pilot -a nop -k 1 -n 8 -e docker -o ../../jobs \
+  --job-name 20261207_umr-gym-pilot_nop_docker_k1
 ```
 
 Flags beyond the required `--output-dir`, `--limit`, `--overwrite` and `--task-ids`:
@@ -52,12 +56,45 @@ Flags beyond the required `--output-dir`, `--limit`, `--overwrite` and `--task-i
 - `--splits`
 - `--image`
 - `--budget`: default 32 calls.
-- `--network-mode`: default `no-network`. Harbor 0.27's Docker backend rejects `no-network`, so use `public` there.
+- `--network-mode`: default `no-network`. Harbor 0.28 enforces it on Docker and E2B; the global Harbor 0.27
+  tool rejects it on Docker.
 - `--seed`: shuffle before `--limit`.
+
+## E2B without an API key
+
+`umr_gym.e2b:LoginE2BEnvironment` is Harbor 0.28's E2B environment with one change. When `E2B_API_KEY` is
+unset, it signs every E2B API request with the OAuth token of `e2b auth login` (`~/.e2b/config.json`, or
+`E2B_LOGIN_CONFIG`) and sets `E2B_DOMAIN` to the login's project domain. The token lives 60 minutes. It is
+refreshed before expiry with the CLI's protocol and lock, and written back to the config file. When
+`E2B_API_KEY` is set, the class behaves exactly like Harbor's `e2b` environment.
+
+Every task runs the shared base image. On E2B that image is a prebuilt template with the Docker tag's name,
+`umr-gym-base:<version>`. It is built once from `docker/umr-gym/Dockerfile` with the repository root as
+context. Harbor then starts every trial and every separate verifier from it, and uploads the task's
+`environment/` files to `/app`. No per-task template is built.
+
+```bash
+e2b auth login            # once per machine
+cd adapters/umr-gym && uv sync
+# once per base-image version: build, then smoke-test one offline sandbox (about a minute)
+env -u E2B_API_KEY uv run python -m umr_gym.e2b build-template
+env -u E2B_API_KEY uv run harbor run -p ../../datasets/umr-gym-pilot -a oracle -k 5 -n 16 \
+  -e umr_gym.e2b:LoginE2BEnvironment --ek prebuilt_template_id=umr-gym-base:0.1.0 -o ../../jobs \
+  --job-name 20261207_umr-gym-pilot_oracle_e2b_k5
+```
+
+Rebuild the template, like the Docker image, whenever `src/mechprover` or the executor changes. Harbor
+warns that the task's `cpus`, `memory_mb` and `docker_image` are ignored; the template carries 1 vCPU and
+2 GB (`--cpus`, `--memory-mb`). E2B applies a Dockerfile's `ENV` only during the build, so `umr` falls back to
+its default work directory `/app`. The Dockerfile sets `USER root` because E2B's default user is `user`.
+
+Every refresh replaces the refresh token, so a copy of `config.json` on a second machine stops working after
+the first refresh on either side. Log in separately on each machine.
+`harbor` here is the pinned 0.28.0 in this package's environment, not the global tool.
 
 ## Notes
 
 - Parity experiments do not apply: UMR-Gym has no original harness to match. `parity_experiment.json` and
   `adapter_metadata.json` are the unfilled scaffold files.
-- On E2B, each task's distinct `environment/` becomes its own template build. See instruction.md
-  Section 6.3 before large E2B runs.
+- `environment/` must not contain a Dockerfile. With one present, Harbor builds it, skips the upload of the
+  loose files and, on E2B, builds one template per task.

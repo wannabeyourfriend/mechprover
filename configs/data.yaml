@@ -19,7 +19,8 @@ use:
 filter:
   max_state_tokens: 6000
   flag_events_at_least: 10
-  flag_families: [保护, 去保护]
+  # English names; mechprover.data.bundle.SOURCE_FAMILY maps them to the bundle's source_family labels.
+  flag_families: [protection, deprotection]
 
 # dev: whole extended_group units drawn from priority.
 dev_fraction: 0.05

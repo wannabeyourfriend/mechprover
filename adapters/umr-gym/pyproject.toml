@@ -1,13 +1,14 @@
 [project]
 name = "harbor-umr-gym-adapter"
 version = "0.1.0"
-description = "Harbor adapter that writes UMR-Gym tasks from the P1 task table"
+description = "Harbor adapter that writes UMR-Gym tasks from the P1 task table, and an E2B environment that uses the CLI login"
 readme = "README.md"
 authors = [
     { name = "zixuan-alex-wang", email = "zixuan.alex.wang@outlook.com" }
 ]
 requires-python = ">=3.12"
-dependencies = []
+# e2b is pinned because umr_gym.e2b relies on how ApiClient picks up an Authorization header.
+dependencies = ["harbor[e2b]==0.28.0", "e2b==2.67.1", "httpx>=0.27"]
 
 [project.scripts]
 umr-gym = "umr_gym.main:main"

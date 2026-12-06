@@ -3,6 +3,9 @@ from collections.abc import Iterator
 from functools import cache
 from pathlib import Path
 
+# The bundle labels source families in Chinese; escapes keep the repository ASCII.
+SOURCE_FAMILY = {"protection": "\u4fdd\u62a4", "deprotection": "\u53bb\u4fdd\u62a4"}
+
 
 @cache
 def tools(root: Path):
