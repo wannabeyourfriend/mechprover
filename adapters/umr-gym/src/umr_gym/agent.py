@@ -27,6 +27,9 @@ VERSION = "0.1.0"
 # Long responses hit the teacher endpoint's per-user concurrency limit; back off up to a minute between tries.
 MAX_RETRIES = 8
 MAX_BACKOFF_SEC = 60
+# Seconds for one response. LiteLLM's default of 600 cut off 32k-token responses from a loaded vLLM server (about
+# 30 tokens/s per sequence at 190 sequences on four A800s, 2026-12-07), and every retry was cut off again.
+REQUEST_TIMEOUT = 3600
 # Errors that a retry cannot fix.
 ABORT = (litellm.exceptions.AuthenticationError, litellm.exceptions.NotFoundError,
          litellm.exceptions.PermissionDeniedError, litellm.exceptions.UnsupportedParamsError)
@@ -34,12 +37,12 @@ ABORT = (litellm.exceptions.AuthenticationError, litellm.exceptions.NotFoundErro
 
 def litellm_completer(model: str, *, api_base: str | None, credentials: dict[str, Any], temperature: float | None,
                       top_p: float | None, max_tokens: int, keep_reasoning: bool,
-                      extra_body: dict[str, Any] | None = None):
+                      extra_body: dict[str, Any] | None = None, timeout: float = REQUEST_TIMEOUT):
     """A harness completer over LiteLLM with native tool calls; extra_body passes provider options (top_k, reasoning)."""
 
     async def complete(messages: list[dict], tools: list[dict]) -> Completion:
         kwargs: dict[str, Any] = {"model": model, "messages": messages, "tools": tools, "max_tokens": max_tokens,
-                                  "api_base": api_base, "num_retries": 0, **credentials}
+                                  "api_base": api_base, "num_retries": 0, "timeout": timeout, **credentials}
         if extra_body:
             kwargs["extra_body"] = extra_body
         if temperature is not None:

@@ -12,7 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from umr_gym.adapter import REPO
-from umr_gym.agent import litellm_completer, trajectory, write_trajectory
+from umr_gym.agent import REQUEST_TIMEOUT, litellm_completer, trajectory, write_trajectory
 from umr_gym.harness import (BUDGET, MAX_ROLLBACKS, ToolUnavailable, command_argv, observation, run_episode,
                              step_argv)
 
@@ -122,7 +122,7 @@ async def run_job(args) -> None:
             raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9); --resume continues it")
         # Concurrency, timeouts and the endpoint's address may change on resume (a job can move to another host or
         # port with the same served model); everything that shapes a trial must not.
-        free = {"runner", "n_concurrent", "command_timeout", "base_url"}
+        free = {"runner", "n_concurrent", "command_timeout", "base_url", "request_timeout"}
         saved = json.loads((job / "config.json").read_text())
         # Options added since the job started are absent from its config: they count as the behavior the job ran
         # with (LEGACY), or as None for options that only name inputs.
@@ -136,7 +136,8 @@ async def run_job(args) -> None:
     credentials = {"api_key": os.environ[args.api_key_name]} if args.api_key_name else {}
     complete = litellm_completer(args.model, api_base=args.base_url, credentials=credentials,
                                  temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens,
-                                 keep_reasoning=True, extra_body=json.loads(args.extra_body) if args.extra_body else None)
+                                 keep_reasoning=True, extra_body=json.loads(args.extra_body) if args.extra_body else None,
+                                 timeout=args.request_timeout)
     task_ids = args.task_ids or (args.task_ids_file.read_text().split() if args.task_ids_file else None)
     tasks = tasks_in(args.path, task_ids, args.limit)
     gate = asyncio.Semaphore(args.n_concurrent)
@@ -269,6 +270,7 @@ def main() -> None:
     run.add_argument("--max-tokens", type=int, default=32768, help="Per response, reasoning included.")
     run.add_argument("--extra-body", help='Provider options as JSON, e.g. \'{"top_k": 20, "reasoning": {"enabled": true}}\'.')
     run.add_argument("--command-timeout", type=int, default=300)
+    run.add_argument("--request-timeout", type=float, default=REQUEST_TIMEOUT, help="Seconds for one model response")
     run.add_argument("-o", "--jobs-dir", type=Path, default=REPO / "jobs")
     run.add_argument("--job-name", required=True, help="<yyyymmdd>_<dataset>_<agent>-<model>_local_k<attempts>")
     run.add_argument("--resume", action="store_true", help="Continue an interrupted job; finished trials are kept.")
