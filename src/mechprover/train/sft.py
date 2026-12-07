@@ -28,7 +28,9 @@ def tokenize(record: dict, tokenizer) -> dict:
         while span < len(spans) and start >= spans[span][1]:
             span += 1
         mask.append(int(span < len(spans) and start >= spans[span][0]))
-    return {"input_ids": encoded["input_ids"], "assistant_masks": mask, "task_id": record["task_id"]}
+    # TRL uses a pre-tokenized `labels` column as is; -100 leaves a token out of the loss.
+    labels = [t if m else -100 for t, m in zip(encoded["input_ids"], mask)]
+    return {"input_ids": encoded["input_ids"], "labels": labels, "task_id": record["task_id"]}
 
 
 def load(path: Path, tokenizer, max_length: int, limit: int | None) -> tuple[Dataset, dict]:
@@ -37,7 +39,7 @@ def load(path: Path, tokenizer, max_length: int, limit: int | None) -> tuple[Dat
     kept = [r for r in rows if len(r["input_ids"]) <= max_length]
     stats = {"records": len(rows), "kept": len(kept), "dropped_over_max_length": len(rows) - len(kept),
              "tokens": sum(len(r["input_ids"]) for r in kept),
-             "assistant_tokens": sum(sum(r["assistant_masks"]) for r in kept)}
+             "assistant_tokens": sum(sum(t != -100 for t in r["labels"]) for r in kept)}
     return Dataset.from_list(kept).remove_columns("task_id"), stats
 
 
@@ -63,7 +65,7 @@ def main() -> None:
         output_dir=str(args.out), run_name=args.run_name, report_to="wandb",
         num_train_epochs=args.epochs, max_steps=args.max_steps, learning_rate=args.lr, lr_scheduler_type="cosine", warmup_steps=0.05,
         per_device_train_batch_size=1, gradient_accumulation_steps=args.batch_size // world,
-        bf16=True, gradient_checkpointing=True, max_length=args.max_length, assistant_only_loss=True,
+        bf16=True, gradient_checkpointing=True, max_length=args.max_length,
         use_liger_kernel=True, logging_steps=1, save_strategy="no", seed=0,
         fsdp="full_shard auto_wrap", fsdp_config={"transformer_layer_cls_to_wrap": ["Qwen3_5DecoderLayer"]},
     )
