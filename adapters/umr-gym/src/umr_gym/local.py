@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import json
 import os
+import shlex
 import shutil
 import tempfile
 import time
@@ -200,6 +201,34 @@ async def replay_job(args) -> None:
         raise SystemExit(1)
 
 
+async def oracle_task(task_dir: Path, timeout: int) -> dict:
+    """Harbor's oracle without a sandbox: replay the `umr` lines of solution/solve.sh, then run the verifier."""
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / "app"
+        shutil.copytree(task_dir / "environment", app)
+        backend = LocalBackend(app, timeout)
+        for line in (task_dir / "solution" / "solve.sh").read_text().splitlines():
+            if line.startswith("umr "):
+                await backend.execute(shlex.split(line)[1:])
+        rewards = await verify(task_dir, app, Path(tmp) / "verifier")
+    return {"task": task_dir.name, "reward": rewards["reward"]}
+
+
+async def oracle_job(args) -> None:
+    gate = asyncio.Semaphore(args.n_concurrent)
+
+    async def one(task_dir: Path) -> dict:
+        async with gate:
+            return await oracle_task(task_dir, args.command_timeout)
+
+    reports = await asyncio.gather(*map(one, tasks_in(args.path, None, None)))
+    failed = [r for r in reports if r["reward"] != 1.0]
+    print(json.dumps({"path": str(args.path), "tasks": len(reports), "reward_1": len(reports) - len(failed),
+                      "failed": failed}, indent=2))
+    if failed:
+        raise SystemExit(1)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description="Run the UMR-Gym harnesses without a sandbox, or check parity.")
     commands = parser.add_subparsers(dest="command", required=True)
@@ -230,6 +259,11 @@ def main() -> None:
     replay.add_argument("-n", "--n-concurrent", type=int, default=16)
     replay.add_argument("--command-timeout", type=int, default=300)
     replay.set_defaults(func=replay_job)
+    oracle = commands.add_parser("oracle", help="Replay every task's reference solution and require reward 1.0.")
+    oracle.add_argument("-p", "--path", type=Path, required=True, help="Directory of Harbor tasks.")
+    oracle.add_argument("-n", "--n-concurrent", type=int, default=16)
+    oracle.add_argument("--command-timeout", type=int, default=300)
+    oracle.set_defaults(func=oracle_job)
     args = parser.parse_args()
     if getattr(args, "env_file", None):
         load_dotenv(args.env_file)

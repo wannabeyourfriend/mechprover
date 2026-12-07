@@ -20,7 +20,8 @@ data = [
 ]
 train = [
     "jinja2>=3.1.6",
-    "transformers>=5.26",
+    # vLLM 0.34 (the A800's serving engine) needs transformers <5.23; the Qwen3.5 chat template works from 5.16.
+    "transformers>=5.16.1",
 ]
 
 [project.scripts]

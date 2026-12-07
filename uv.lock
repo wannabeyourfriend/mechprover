@@ -315,7 +315,7 @@ requires-dist = [
     { name = "pyyaml", marker = "extra == 'data'", specifier = ">=6" },
     { name = "rdkit", specifier = "==2026.9.1" },
     { name = "tokenizers", marker = "extra == 'data'", specifier = ">=0.23.3" },
-    { name = "transformers", marker = "extra == 'train'", specifier = ">=5.26" },
+    { name = "transformers", marker = "extra == 'train'", specifier = ">=5.16.1" },
 ]
 provides-extras = ["data", "train"]
 
