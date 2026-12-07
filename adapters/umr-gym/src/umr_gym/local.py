@@ -101,8 +101,10 @@ async def run_job(args) -> None:
     if job.exists():
         if not args.resume:
             raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9); --resume continues it")
+        # Concurrency and timeouts may change on resume; everything that shapes a trial must not.
+        free = {"runner", "n_concurrent", "command_timeout"}
         saved = json.loads((job / "config.json").read_text())
-        if {k: v for k, v in saved.items() if k != "runner"} != config:
+        if {k: v for k, v in saved.items() if k not in free} != {k: v for k, v in config.items() if k not in free}:
             raise SystemExit(f"--resume needs the same arguments as the original run of {job}")
     else:
         job.mkdir(parents=True)
