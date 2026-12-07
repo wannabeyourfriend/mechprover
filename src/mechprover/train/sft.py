@@ -31,9 +31,9 @@ def tokenize(record: dict, tokenizer) -> dict:
     return {"input_ids": encoded["input_ids"], "assistant_masks": mask, "task_id": record["task_id"]}
 
 
-def load(path: Path, tokenizer, max_length: int) -> tuple[Dataset, dict]:
+def load(path: Path, tokenizer, max_length: int, limit: int | None) -> tuple[Dataset, dict]:
     with gzip.open(path, "rt") as f:
-        rows = [tokenize(json.loads(line), tokenizer) for line in f]
+        rows = [tokenize(json.loads(line), tokenizer) for _, line in zip(range(limit or 10**9), f)]
     kept = [r for r in rows if len(r["input_ids"]) <= max_length]
     stats = {"records": len(rows), "kept": len(kept), "dropped_over_max_length": len(rows) - len(kept),
              "tokens": sum(len(r["input_ids"]) for r in kept),
@@ -51,15 +51,17 @@ def main() -> None:
     parser.add_argument("--epochs", type=float, default=2)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--batch-size", type=int, default=32, help="Sequences per optimizer step, over all GPUs")
+    parser.add_argument("--limit", type=int, help="Use only the first N records (smoke tests)")
+    parser.add_argument("--max-steps", type=int, default=-1, help="Stop after N optimizer steps (smoke tests)")
     args = parser.parse_args()
 
     tokenizer = AutoTokenizer.from_pretrained(args.model)
-    dataset, stats = load(args.data, tokenizer, args.max_length)
+    dataset, stats = load(args.data, tokenizer, args.max_length, args.limit)
     world = int(os.environ.get("WORLD_SIZE", 1))
     config = SFTConfig(
         # On the A800 W&B is unreachable: run with WANDB_MODE=offline and `wandb sync` the run directory elsewhere.
         output_dir=str(args.out), run_name=args.run_name, report_to="wandb",
-        num_train_epochs=args.epochs, learning_rate=args.lr, lr_scheduler_type="cosine", warmup_ratio=0.05,
+        num_train_epochs=args.epochs, max_steps=args.max_steps, learning_rate=args.lr, lr_scheduler_type="cosine", warmup_ratio=0.05,
         per_device_train_batch_size=1, gradient_accumulation_steps=args.batch_size // world,
         bf16=True, gradient_checkpointing=True, max_length=args.max_length, assistant_only_loss=True,
         use_liger_kernel=True, logging_steps=1, save_strategy="no", seed=0,
