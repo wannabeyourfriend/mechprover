@@ -81,7 +81,7 @@ tool arguments map one to one onto `umr step` arguments (`step_argv`, `step_argu
 ```bash
 env -u E2B_API_KEY uv run harbor run -p ../../datasets/umr-gym-pilot -a umr_gym.agent:UMRToolAgent \
   -m openai/deepseek-v4.1-flash --base-url "$TEACHER_BASE_URL" --api-key-name TEACHER_API_KEY --env-file ../../.env \
-  -e umr_gym.e2b:LoginE2BEnvironment --ek prebuilt_template_id=umr-gym-base:0.1.0 -n 8 -o ../../jobs \
+  -e umr_gym.e2b:LoginE2BEnvironment --ek prebuilt_template_id=umr-gym-base:0.1.1 -n 8 -o ../../jobs \
   --job-name 20261207_umr-gym-pilot_umr-tools-deepseek-v4.1-flash_e2b_k1
 ```
 
@@ -121,7 +121,7 @@ cd adapters/umr-gym && uv sync
 # once per base-image version: build, then smoke-test one offline sandbox (about a minute)
 env -u E2B_API_KEY uv run python -m umr_gym.e2b build-template
 env -u E2B_API_KEY uv run harbor run -p ../../datasets/umr-gym-pilot -a oracle -k 5 -n 16 \
-  -e umr_gym.e2b:LoginE2BEnvironment --ek prebuilt_template_id=umr-gym-base:0.1.0 -o ../../jobs \
+  -e umr_gym.e2b:LoginE2BEnvironment --ek prebuilt_template_id=umr-gym-base:0.1.1 -o ../../jobs \
   --job-name 20261207_umr-gym-pilot_oracle_e2b_k5
 ```
 

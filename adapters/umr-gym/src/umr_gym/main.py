@@ -44,7 +44,7 @@ def main() -> None:
                         help="Task table written by the P1 cleaning pipeline (tasks.jsonl.gz)")
     parser.add_argument("--splits", nargs="+", default=None,
                         help="Only these splits (train, dev, train_extra, val_id, test_id)")
-    parser.add_argument("--image", default="umr-gym-base:0.1.0", help="Shared base image for every task")
+    parser.add_argument("--image", help="Shared base image for every task (default: umr-gym-base:<project version>)")
     parser.add_argument("--budget", type=int, default=32, help="Tool-call budget stated in the instruction")
     parser.add_argument("--network-mode", default="no-network", help="[environment].network_mode")
     parser.add_argument("--seed", type=int, default=None, help="Shuffle with this seed before --limit")

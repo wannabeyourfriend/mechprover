@@ -4,7 +4,6 @@ import json
 import os
 import threading
 import time
-import tomllib
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any, override
@@ -14,7 +13,7 @@ from e2b import Sandbox, Template, default_build_logger
 from e2b.api import ApiClient
 from harbor.environments.e2b import E2BEnvironment
 
-from umr_gym.adapter import REPO
+from umr_gym.adapter import REPO, base_image
 
 CONFIG_PATH = Path(os.environ.get("E2B_LOGIN_CONFIG", "~/.e2b/config.json")).expanduser()
 # Same proper-lockfile settings as the e2b CLI, so the two never refresh the same refresh token at once.
@@ -152,11 +151,6 @@ def check() -> None:
     print(f"login accepted on api.{os.environ['E2B_DOMAIN']}, {len(running)} running sandboxes")
 
 
-def base_image_ref() -> str:
-    version = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
-    return f"umr-gym-base:{version}"
-
-
 def build_template(name: str, cpus: int, memory_mb: int) -> None:
     """Build docker/umr-gym/Dockerfile as an E2B template, then smoke-test one sandbox from it."""
     template = Template(file_context_path=REPO).from_dockerfile(str(REPO / "docker" / "umr-gym" / "Dockerfile"))
@@ -177,7 +171,7 @@ def main() -> None:
     commands = parser.add_subparsers(dest="command", required=True)
     commands.add_parser("check", help="Read-only check that the login reaches the E2B API.")
     build = commands.add_parser("build-template", help="Build the UMR-Gym base image as an E2B template.")
-    build.add_argument("--name", default=base_image_ref(), help="Template name:tag (default: the Docker tag).")
+    build.add_argument("--name", default=base_image(), help="Template name:tag (default: the Docker tag).")
     build.add_argument("--cpus", type=int, default=1)
     build.add_argument("--memory-mb", type=int, default=2048)
     args = parser.parse_args()

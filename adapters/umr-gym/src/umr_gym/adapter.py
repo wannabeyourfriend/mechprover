@@ -3,11 +3,18 @@ import json
 import random
 import shlex
 import shutil
+import tomllib
 from pathlib import Path
 
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
 REPO = Path(__file__).resolve().parents[4]
 DEFAULT_TASKS = REPO / "outputs" / "clean" / "v1" / "tasks.jsonl.gz"
+
+
+def base_image() -> str:
+    """Docker tag and E2B template name of the shared image: umr-gym-base:<mechprover version>."""
+    version = tomllib.loads((REPO / "pyproject.toml").read_text())["project"]["version"]
+    return f"umr-gym-base:{version}"
 
 
 def fill(text: str, values: dict) -> str:
@@ -51,7 +58,7 @@ class UMRGymAdapter:
         task_ids: list[str] | None = None,
         tasks_file: Path = DEFAULT_TASKS,
         splits: list[str] | None = None,
-        image: str = "umr-gym-base:0.1.0",
+        image: str | None = None,
         budget: int = 32,
         network_mode: str = "no-network",
         seed: int | None = None,
@@ -62,7 +69,7 @@ class UMRGymAdapter:
         self.task_ids = set(task_ids) if task_ids else None
         self.tasks_file = Path(tasks_file)
         self.splits = set(splits) if splits else None
-        self.image = image
+        self.image = image or base_image()
         self.budget = budget
         self.network_mode = network_mode
         self.seed = seed
