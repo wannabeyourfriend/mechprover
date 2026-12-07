@@ -70,6 +70,10 @@ def tasks_in(path: Path, task_ids: list[str] | None, limit: int | None) -> list[
 
 async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, complete, budget: int,
                     timeout: int) -> dict:
+    if (trial_dir / "result.json").exists():
+        return json.loads((trial_dir / "result.json").read_text())
+    if trial_dir.exists():
+        shutil.rmtree(trial_dir)  # cut off mid-run: start the trial over
     app = trial_dir / "app"
     shutil.copytree(task_dir / "environment", app)
     backend = LocalBackend(app, timeout)
@@ -93,11 +97,16 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
 
 async def run_job(args) -> None:
     job = args.jobs_dir / args.job_name
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in {"func", "resume"}}
     if job.exists():
-        raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9)")
-    job.mkdir(parents=True)
-    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k != "func"}
-    (job / "config.json").write_text(json.dumps({"runner": "umr_gym.local", **config}, indent=2) + "\n")
+        if not args.resume:
+            raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9); --resume continues it")
+        saved = json.loads((job / "config.json").read_text())
+        if {k: v for k, v in saved.items() if k != "runner"} != config:
+            raise SystemExit(f"--resume needs the same arguments as the original run of {job}")
+    else:
+        job.mkdir(parents=True)
+        (job / "config.json").write_text(json.dumps({"runner": "umr_gym.local", **config}, indent=2) + "\n")
     credentials = {"api_key": os.environ[args.api_key_name]} if args.api_key_name else {}
     complete = litellm_completer(args.model, api_base=args.base_url, credentials=credentials,
                                  temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens,
@@ -198,6 +207,7 @@ def main() -> None:
     run.add_argument("--command-timeout", type=int, default=300)
     run.add_argument("-o", "--jobs-dir", type=Path, default=REPO / "jobs")
     run.add_argument("--job-name", required=True, help="<yyyymmdd>_<dataset>_<agent>-<model>_local_k<attempts>")
+    run.add_argument("--resume", action="store_true", help="Continue an interrupted job; finished trials are kept.")
     run.set_defaults(func=run_job)
     replay = commands.add_parser("replay", help="Replay a Harbor job's tool calls locally and compare.")
     replay.add_argument("job", type=Path, help="Harbor job directory.")
