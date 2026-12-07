@@ -61,7 +61,7 @@ def main() -> None:
     config = SFTConfig(
         # On the A800 W&B is unreachable: run with WANDB_MODE=offline and `wandb sync` the run directory elsewhere.
         output_dir=str(args.out), run_name=args.run_name, report_to="wandb",
-        num_train_epochs=args.epochs, max_steps=args.max_steps, learning_rate=args.lr, lr_scheduler_type="cosine", warmup_ratio=0.05,
+        num_train_epochs=args.epochs, max_steps=args.max_steps, learning_rate=args.lr, lr_scheduler_type="cosine", warmup_steps=0.05,
         per_device_train_batch_size=1, gradient_accumulation_steps=args.batch_size // world,
         bf16=True, gradient_checkpointing=True, max_length=args.max_length, assistant_only_loss=True,
         use_liger_kernel=True, logging_steps=1, save_strategy="no", seed=0,
