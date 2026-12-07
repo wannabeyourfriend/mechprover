@@ -10,7 +10,10 @@ HELD_OUT = {"val_id", "test_id"}
 
 
 def chat_messages(traj: dict) -> list[dict]:
-    """ATIF steps -> OpenAI-format chat messages with tool calls, tool results and reasoning."""
+    """ATIF steps -> chat messages with tool calls, tool results and reasoning.
+
+    Tool-call arguments are objects, as Hugging Face chat templates expect: Qwen3.5 renders each one as a
+    `<parameter=...>` block and cannot take the JSON string of the OpenAI wire format."""
     messages = []
     for step in traj["steps"]:
         if step["source"] in {"system", "user"}:
@@ -23,7 +26,7 @@ def chat_messages(traj: dict) -> list[dict]:
         if calls:
             message["tool_calls"] = [{"id": c["tool_call_id"], "type": "function",
                                       "function": {"name": c["function_name"],
-                                                   "arguments": json.dumps(c["arguments"], ensure_ascii=False)}}
+                                                   "arguments": c["arguments"]}}
                                      for c in calls]
         messages.append(message)
         for result in (step.get("observation") or {}).get("results", []):
