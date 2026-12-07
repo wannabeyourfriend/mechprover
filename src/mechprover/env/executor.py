@@ -240,10 +240,29 @@ def gold_steps(document: dict) -> list[Step]:
     return steps
 
 
+# The executor's element rules admit hypervalent states (for example I(V) in IBX-type oxidants) that RDKit's
+# default valence table rejects. Those molecules skip only the valence check; all others sanitize as before.
+LENIENT = Chem.SanitizeFlags.SANITIZE_ALL ^ Chem.SanitizeFlags.SANITIZE_PROPERTIES
+
+
+def sanitize(mol) -> None:
+    try:
+        Chem.SanitizeMol(mol)
+    except Chem.AtomValenceException:
+        Chem.SanitizeMol(mol, LENIENT)
+
+
+def remove_hs(mol):
+    """Chem.RemoveHs with the same sanitization as `sanitize` (RemoveHs alone re-runs the strict check)."""
+    out = Chem.RemoveHs(mol, sanitize=False)
+    sanitize(out)
+    return out
+
+
 def mol_of(view):
     with rdBase.BlockLogs():
         mol = to_rdkit(view)
-        Chem.SanitizeMol(mol)
+        sanitize(mol)
     return mol
 
 
@@ -251,7 +270,7 @@ def unmapped_smiles(molecule, stereo: bool) -> str:
     clone = Chem.Mol(molecule)
     for atom in clone.GetAtoms():
         atom.SetAtomMapNum(0)
-    return Chem.MolToSmiles(Chem.RemoveHs(clone), isomericSmiles=stereo)
+    return Chem.MolToSmiles(remove_hs(clone), isomericSmiles=stereo)
 
 
 def species(view, stereo: bool) -> tuple[str, ...]:
@@ -287,7 +306,7 @@ def skeleton_key(fragment) -> str:
 def skeleton_species(view) -> tuple[str, ...]:
     """Sorted multiset of resonance-invariant keys of every species; used to match intermediates."""
     with rdBase.BlockLogs():
-        mol = Chem.RemoveHs(mol_of(view))
+        mol = remove_hs(mol_of(view))
         return tuple(sorted(skeleton_key(p) for p in Chem.GetMolFrags(mol, asMols=True)))
 
 

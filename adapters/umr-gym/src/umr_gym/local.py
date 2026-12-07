@@ -87,9 +87,15 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
                          trajectory(episode, agent_name=agent, model=model, session_id=trial_dir.name, budget=budget))
     except Exception as exc:  # recorded per trial; the job continues
         exception = f"{type(exc).__name__}: {exc}"
-    rewards = await verify(task_dir, app, trial_dir / "verifier")
+    # A verifier failure is a defect to fix, not an endpoint outage: record it, keep the job going, never rerun it.
+    rewards, verifier_error = {}, None
+    try:
+        rewards = await verify(task_dir, app, trial_dir / "verifier")
+    except RuntimeError as exc:
+        verifier_error = str(exc)[-2000:]
     result = {"task_name": task_dir.name, "trial_name": trial_dir.name, "agent": agent, "model": model,
-              "rewards": rewards, "exception": exception, "seconds": round(time.time() - started, 1),
+              "rewards": rewards, "exception": exception, "verifier_error": verifier_error,
+              "seconds": round(time.time() - started, 1),
               "stop_reason": episode.stop_reason if episode else None,
               "n_calls": episode.n_calls if episode else None, "n_turns": len(episode.turns) if episode else None,
               "usage": episode.usage() if episode else None}
@@ -126,12 +132,13 @@ async def run_job(args) -> None:
 
     results = await asyncio.gather(*(one(t, i) for t in tasks for i in range(args.n_attempts)))
     # Infrastructure failures (endpoint errors) are rerun, not scored as model failures.
-    valid = [r for r in results if not r["exception"]]
+    valid = [r for r in results if not r["exception"] and not r.get("verifier_error")]
     keys = sorted({k for r in valid for k in r["rewards"]})
     summary = {"n_trials": len(results), "n_valid": len(valid), "n_tasks": len(tasks), "n_attempts": args.n_attempts,
                "mean_over_valid": {k: round(sum(r["rewards"].get(k, 0) for r in valid) / len(valid), 4)
                                    for k in keys} if valid else {},
                "exceptions": [r["trial_name"] for r in results if r["exception"]],
+               "verifier_errors": [r["trial_name"] for r in results if r.get("verifier_error")],
                "stop_reasons": dict(Counter(r["stop_reason"] for r in results)),
                "usage": {k: sum((r["usage"] or {}).get(k) or 0 for r in results)
                          for k in ("prompt_tokens", "completion_tokens", "cost_usd")}}
