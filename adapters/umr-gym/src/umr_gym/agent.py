@@ -33,12 +33,15 @@ ABORT = (litellm.exceptions.AuthenticationError, litellm.exceptions.NotFoundErro
 
 
 def litellm_completer(model: str, *, api_base: str | None, credentials: dict[str, Any], temperature: float | None,
-                      top_p: float | None, max_tokens: int, keep_reasoning: bool):
-    """A harness completer over LiteLLM with native tool calls."""
+                      top_p: float | None, max_tokens: int, keep_reasoning: bool,
+                      extra_body: dict[str, Any] | None = None):
+    """A harness completer over LiteLLM with native tool calls; extra_body passes provider options (top_k, reasoning)."""
 
     async def complete(messages: list[dict], tools: list[dict]) -> Completion:
         kwargs: dict[str, Any] = {"model": model, "messages": messages, "tools": tools, "max_tokens": max_tokens,
                                   "api_base": api_base, "num_retries": 0, **credentials}
+        if extra_body:
+            kwargs["extra_body"] = extra_body
         if temperature is not None:
             kwargs["temperature"] = temperature
         if top_p is not None:
@@ -126,6 +129,7 @@ class UMRAgentOptions(AgentOptions):
     max_tokens: int = Field(default=32768, description="Maximum tokens per model response, reasoning included.")
     command_timeout_sec: int = Field(default=300, description="Timeout of one umr call in the environment.")
     keep_reasoning: bool = Field(default=True, description="Send reasoning back to the model within a task.")
+    extra_body: str | None = Field(default=None, description='Provider options as JSON, e.g. \'{"top_k": 20}\'.')
 
 
 class UMRToolAgent(BaseAgent):
@@ -161,7 +165,8 @@ class UMRToolAgent(BaseAgent):
             self.model_name, api_base=litellm_api_base(connection),
             credentials=litellm_credential_kwargs(connection, explicit_env=self._extra_env),
             temperature=self.options.temperature, top_p=self.options.top_p, max_tokens=self.options.max_tokens,
-            keep_reasoning=self.options.keep_reasoning)
+            keep_reasoning=self.options.keep_reasoning,
+            extra_body=json.loads(self.options.extra_body) if self.options.extra_body else None)
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         timeout = self.options.command_timeout_sec

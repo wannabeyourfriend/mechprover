@@ -110,7 +110,7 @@ async def run_job(args) -> None:
     credentials = {"api_key": os.environ[args.api_key_name]} if args.api_key_name else {}
     complete = litellm_completer(args.model, api_base=args.base_url, credentials=credentials,
                                  temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens,
-                                 keep_reasoning=True)
+                                 keep_reasoning=True, extra_body=json.loads(args.extra_body) if args.extra_body else None)
     tasks = tasks_in(args.path, args.task_ids, args.limit)
     gate = asyncio.Semaphore(args.n_concurrent)
 
@@ -204,6 +204,7 @@ def main() -> None:
     run.add_argument("--temperature", type=float)
     run.add_argument("--top-p", type=float)
     run.add_argument("--max-tokens", type=int, default=32768, help="Per response, reasoning included.")
+    run.add_argument("--extra-body", help='Provider options as JSON, e.g. \'{"top_k": 20, "reasoning": {"enabled": true}}\'.')
     run.add_argument("--command-timeout", type=int, default=300)
     run.add_argument("-o", "--jobs-dir", type=Path, default=REPO / "jobs")
     run.add_argument("--job-name", required=True, help="<yyyymmdd>_<dataset>_<agent>-<model>_local_k<attempts>")
