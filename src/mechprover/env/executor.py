@@ -249,6 +249,7 @@ def sanitize(mol) -> None:
     try:
         Chem.SanitizeMol(mol)
     except Chem.AtomValenceException:
+        mol.UpdatePropertyCache(strict=False)  # implicit H counts, which the skipped step would compute
         Chem.SanitizeMol(mol, LENIENT)
 
 
@@ -257,6 +258,14 @@ def remove_hs(mol):
     out = Chem.RemoveHs(mol, sanitize=False)
     sanitize(out)
     return out
+
+
+def fragments(mol) -> tuple:
+    """Chem.GetMolFrags(asMols=True) with the same sanitization as `sanitize`."""
+    parts = Chem.GetMolFrags(mol, asMols=True, sanitizeFrags=False)
+    for part in parts:
+        sanitize(part)
+    return parts
 
 
 def mol_of(view):
@@ -276,7 +285,7 @@ def unmapped_smiles(molecule, stereo: bool) -> str:
 def species(view, stereo: bool) -> tuple[str, ...]:
     """Sorted multiset of unmapped canonical SMILES of every species in the state."""
     with rdBase.BlockLogs():
-        return tuple(sorted(unmapped_smiles(p, stereo) for p in Chem.GetMolFrags(mol_of(view), asMols=True)))
+        return tuple(sorted(unmapped_smiles(p, stereo) for p in fragments(mol_of(view))))
 
 
 def skeleton_key(fragment) -> str:
@@ -307,7 +316,7 @@ def skeleton_species(view) -> tuple[str, ...]:
     """Sorted multiset of resonance-invariant keys of every species; used to match intermediates."""
     with rdBase.BlockLogs():
         mol = remove_hs(mol_of(view))
-        return tuple(sorted(skeleton_key(p) for p in Chem.GetMolFrags(mol, asMols=True)))
+        return tuple(sorted(skeleton_key(p) for p in fragments(mol)))
 
 
 def product_species(product_smiles: str, stereo: bool) -> tuple[str, ...]:
@@ -315,7 +324,7 @@ def product_species(product_smiles: str, stereo: bool) -> tuple[str, ...]:
         target = Chem.MolFromSmiles(product_smiles)
         if target is None:
             raise ValueError(f"Unparseable product SMILES: {product_smiles}")
-        return tuple(sorted(unmapped_smiles(p, stereo) for p in Chem.GetMolFrags(target, asMols=True)))
+        return tuple(sorted(unmapped_smiles(p, stereo) for p in fragments(target)))
 
 
 def contains(state: tuple[str, ...], target: tuple[str, ...]) -> bool:
@@ -329,7 +338,7 @@ def mapped_pieces(view) -> list[str]:
     with rdBase.BlockLogs():
         mol = to_rdkit(view)
         return [Chem.MolToSmiles(p, canonical=True, isomericSmiles=True, kekuleSmiles=True)
-                for p in Chem.GetMolFrags(mol, asMols=True)]
+                for p in fragments(mol)]
 
 
 def render(view) -> str:
