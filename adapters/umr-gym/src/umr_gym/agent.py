@@ -129,7 +129,8 @@ class UMRAgentOptions(AgentOptions):
     max_tokens: int = Field(default=32768, description="Maximum tokens per model response, reasoning included.")
     command_timeout_sec: int = Field(default=300, description="Timeout of one umr call in the environment.")
     keep_reasoning: bool = Field(default=True, description="Send reasoning back to the model within a task.")
-    extra_body: str | None = Field(default=None, description='Provider options as JSON, e.g. \'{"top_k": 20}\'.')
+    # Harbor parses a JSON-looking --ak value, so `--ak 'extra_body={"top_k": 20}'` arrives as a dict.
+    extra_body: dict[str, Any] | None = Field(default=None, description='Provider options, e.g. {"top_k": 20}.')
 
 
 class UMRToolAgent(BaseAgent):
@@ -166,7 +167,7 @@ class UMRToolAgent(BaseAgent):
             credentials=litellm_credential_kwargs(connection, explicit_env=self._extra_env),
             temperature=self.options.temperature, top_p=self.options.top_p, max_tokens=self.options.max_tokens,
             keep_reasoning=self.options.keep_reasoning,
-            extra_body=json.loads(self.options.extra_body) if self.options.extra_body else None)
+            extra_body=self.options.extra_body)
 
     async def run(self, instruction: str, environment: BaseEnvironment, context: AgentContext) -> None:
         timeout = self.options.command_timeout_sec
