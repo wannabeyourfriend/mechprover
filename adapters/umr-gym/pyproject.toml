@@ -1,7 +1,7 @@
 [project]
 name = "harbor-umr-gym-adapter"
 version = "0.1.0"
-description = "Harbor adapter that writes UMR-Gym tasks from the P1 task table, and an E2B environment that uses the CLI login"
+description = "Harbor adapter that writes UMR-Gym tasks, the UMR and direct harness agents, a sandbox-free runner, and an E2B environment that uses the CLI login"
 readme = "README.md"
 authors = [
     { name = "zixuan-alex-wang", email = "zixuan.alex.wang@outlook.com" }
@@ -19,3 +19,9 @@ build-backend = "uv_build"
 
 [tool.uv.build-backend]
 module-name = "umr_gym"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.pytest.ini_options]
+addopts = "--basetemp=../../.work/pytest-umr-gym"

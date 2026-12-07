@@ -1,0 +1,214 @@
+import argparse
+import asyncio
+import json
+import os
+import shutil
+import tempfile
+import time
+from collections import Counter
+from pathlib import Path
+
+from dotenv import load_dotenv
+
+from umr_gym.adapter import REPO
+from umr_gym.agent import litellm_completer, trajectory, write_trajectory
+from umr_gym.harness import BUDGET, command_argv, observation, run_episode, step_argv
+
+# The project venv holds the executor; the same `umr` command and verifier run in the task image.
+UMR = REPO / ".venv" / "bin" / "umr"
+PYTHON = REPO / ".venv" / "bin" / "python"
+MODES = {"umr-tools": "umr", "umr-direct": "direct"}
+NOT_EXECUTED = ("Not run:", "Invalid call", "Episode finished.")
+
+
+async def run_process(argv: list[str], env: dict[str, str] | None = None, timeout: int = 300) -> tuple[str, str, int]:
+    process = await asyncio.create_subprocess_exec(*argv, stdout=asyncio.subprocess.PIPE,
+                                                   stderr=asyncio.subprocess.PIPE, env=env)
+    try:
+        stdout, stderr = await asyncio.wait_for(process.communicate(), timeout)
+    except TimeoutError:
+        process.kill()
+        await process.wait()
+        return "", f"Command timed out after {timeout} s.", 124
+    return stdout.decode(), stderr.decode(), process.returncode
+
+
+class LocalBackend:
+    """Runs `umr` in a work directory on this host instead of a sandbox; the model never gets a shell."""
+
+    def __init__(self, app: Path, timeout: int):
+        self.app, self.timeout = app, timeout
+        self.env = {**os.environ, "UMR_WORKDIR": str(app)}
+
+    async def execute(self, argv: list[str]) -> str:
+        stdout, stderr, _ = await run_process([str(UMR), *argv], self.env, self.timeout)
+        return observation(stdout, stderr)
+
+    async def submit(self, steps: list[list[str]]) -> str:
+        path = self.app.parent / "submission.json"
+        path.write_text(json.dumps({"steps": steps}))
+        return await self.execute(["submit", str(path)])
+
+
+async def verify(task_dir: Path, app: Path, out: Path) -> dict:
+    """The task's own verifier (tests/test.sh runs the same command) on the route left in `app`."""
+    out.mkdir(parents=True, exist_ok=True)
+    _, stderr, code = await run_process([str(PYTHON), "-m", "mechprover.env.verifier", "--reference",
+                                         str(task_dir / "tests" / "reference.json"), "--route", str(app / "route.json"),
+                                         "--out", str(out)])
+    if code != 0:
+        raise RuntimeError(f"verifier failed for {task_dir.name}: {stderr[-500:]}")
+    return json.loads((out / "reward.json").read_text())
+
+
+def tasks_in(path: Path, task_ids: list[str] | None, limit: int | None) -> list[Path]:
+    tasks = sorted(p for p in path.iterdir() if (p / "task.toml").exists())
+    if task_ids:
+        tasks = [t for t in tasks if t.name in set(task_ids)]
+    return tasks[:limit] if limit else tasks
+
+
+async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, complete, budget: int,
+                    timeout: int) -> dict:
+    app = trial_dir / "app"
+    shutil.copytree(task_dir / "environment", app)
+    backend = LocalBackend(app, timeout)
+    started, episode, exception = time.time(), None, None
+    try:
+        episode = await run_episode((task_dir / "instruction.md").read_text(), complete, mode=MODES[agent],
+                                    execute=backend.execute, submit=backend.submit, budget=budget)
+        write_trajectory(trial_dir / "agent" / "trajectory.json",
+                         trajectory(episode, agent_name=agent, model=model, session_id=trial_dir.name, budget=budget))
+    except Exception as exc:  # recorded per trial; the job continues
+        exception = f"{type(exc).__name__}: {exc}"
+    rewards = await verify(task_dir, app, trial_dir / "verifier")
+    result = {"task_name": task_dir.name, "trial_name": trial_dir.name, "agent": agent, "model": model,
+              "rewards": rewards, "exception": exception, "seconds": round(time.time() - started, 1),
+              "stop_reason": episode.stop_reason if episode else None,
+              "n_calls": episode.n_calls if episode else None, "n_turns": len(episode.turns) if episode else None,
+              "usage": episode.usage() if episode else None}
+    (trial_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
+    return result
+
+
+async def run_job(args) -> None:
+    job = args.jobs_dir / args.job_name
+    if job.exists():
+        raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9)")
+    job.mkdir(parents=True)
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k != "func"}
+    (job / "config.json").write_text(json.dumps({"runner": "umr_gym.local", **config}, indent=2) + "\n")
+    credentials = {"api_key": os.environ[args.api_key_name]} if args.api_key_name else {}
+    complete = litellm_completer(args.model, api_base=args.base_url, credentials=credentials,
+                                 temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens,
+                                 keep_reasoning=True)
+    tasks = tasks_in(args.path, args.task_ids, args.limit)
+    gate = asyncio.Semaphore(args.n_concurrent)
+
+    async def one(task_dir: Path, attempt: int) -> dict:
+        async with gate:
+            return await run_trial(task_dir, job / f"{task_dir.name}__{attempt}", args.agent, args.model, complete,
+                                   args.budget, args.command_timeout)
+
+    results = await asyncio.gather(*(one(t, i) for t in tasks for i in range(args.n_attempts)))
+    # Infrastructure failures (endpoint errors) are rerun, not scored as model failures.
+    valid = [r for r in results if not r["exception"]]
+    keys = sorted({k for r in valid for k in r["rewards"]})
+    summary = {"n_trials": len(results), "n_valid": len(valid), "n_tasks": len(tasks), "n_attempts": args.n_attempts,
+               "mean_over_valid": {k: round(sum(r["rewards"].get(k, 0) for r in valid) / len(valid), 4)
+                                   for k in keys} if valid else {},
+               "exceptions": [r["trial_name"] for r in results if r["exception"]],
+               "stop_reasons": dict(Counter(r["stop_reason"] for r in results)),
+               "usage": {k: sum((r["usage"] or {}).get(k) or 0 for r in results)
+                         for k in ("prompt_tokens", "completion_tokens", "cost_usd")}}
+    (job / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+
+
+async def replay_trial(trial_dir: Path, timeout: int) -> dict:
+    """Re-run every executed tool call of a Harbor trial locally; observations and reward must match."""
+    config = json.loads((trial_dir / "config.json").read_text())
+    harbor = json.loads((trial_dir / "result.json").read_text())
+    task_dir = Path(config["task"]["path"])
+    traj = json.loads((trial_dir / "agent" / "trajectory.json").read_text())
+    compared, mismatches = 0, []
+    with tempfile.TemporaryDirectory() as tmp:
+        app = Path(tmp) / "app"
+        shutil.copytree(task_dir / "environment", app)
+        backend = LocalBackend(app, timeout)
+        for step in traj["steps"]:
+            results = {r["source_call_id"]: r["content"] for r in (step.get("observation") or {}).get("results", [])}
+            for call in step.get("tool_calls") or []:
+                recorded = results[call["tool_call_id"]]
+                if call["function_name"] == "finish" or recorded.startswith(NOT_EXECUTED):
+                    continue
+                args = call["arguments"]
+                if call["function_name"] == "submit_route":
+                    local = await backend.submit([step_argv(s) for s in args["steps"]])
+                else:
+                    local = await backend.execute(command_argv(call["function_name"], args))
+                compared += 1
+                if local != recorded:
+                    mismatches.append({"step_id": step["step_id"], "call": call["function_name"],
+                                       "harbor": recorded[:300], "local": local[:300]})
+        rewards = await verify(task_dir, app, Path(tmp) / "verifier")
+    harbor_rewards = (harbor.get("verifier_result") or {}).get("rewards") or {}
+    return {"trial": trial_dir.name, "calls_compared": compared, "mismatches": mismatches,
+            "reward_harbor": harbor_rewards.get("reward"), "reward_local": rewards["reward"],
+            "rewards_equal": harbor_rewards == rewards}
+
+
+async def replay_job(args) -> None:
+    trials = sorted(p for p in args.job.iterdir() if (p / "agent" / "trajectory.json").exists())
+    gate = asyncio.Semaphore(args.n_concurrent)
+
+    async def one(trial_dir: Path) -> dict:
+        async with gate:
+            return await replay_trial(trial_dir, args.command_timeout)
+
+    reports = await asyncio.gather(*map(one, trials))
+    summary = {"job": str(args.job), "trials": len(reports),
+               "calls_compared": sum(r["calls_compared"] for r in reports),
+               "observation_mismatches": sum(len(r["mismatches"]) for r in reports),
+               "reward_mismatches": [r["trial"] for r in reports if not r["rewards_equal"]]}
+    (args.job / "parity.json").write_text(json.dumps({"summary": summary, "trials": reports}, indent=2) + "\n")
+    print(json.dumps(summary, indent=2))
+    if summary["observation_mismatches"] or summary["reward_mismatches"]:
+        raise SystemExit(1)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description="Run the UMR-Gym harnesses without a sandbox, or check parity.")
+    commands = parser.add_subparsers(dest="command", required=True)
+    run = commands.add_parser("run", help="Run an agent on Harbor task directories with the local backend.")
+    run.add_argument("-p", "--path", type=Path, required=True, help="Directory of Harbor tasks.")
+    run.add_argument("-a", "--agent", choices=sorted(MODES), default="umr-tools")
+    run.add_argument("-m", "--model", required=True, help="LiteLLM model name, e.g. openai/deepseek-v4.1-flash.")
+    run.add_argument("--base-url", help="OpenAI-compatible endpoint.")
+    run.add_argument("--api-key-name", help="Environment variable that holds the API key.")
+    run.add_argument("--env-file", type=Path, help="Load variables from this file first.")
+    run.add_argument("-k", "--n-attempts", type=int, default=1)
+    run.add_argument("-n", "--n-concurrent", type=int, default=8)
+    run.add_argument("-l", "--limit", type=int)
+    run.add_argument("--task-ids", nargs="+")
+    run.add_argument("--budget", type=int, default=BUDGET)
+    run.add_argument("--temperature", type=float)
+    run.add_argument("--top-p", type=float)
+    run.add_argument("--max-tokens", type=int, default=32768, help="Per response, reasoning included.")
+    run.add_argument("--command-timeout", type=int, default=300)
+    run.add_argument("-o", "--jobs-dir", type=Path, default=REPO / "jobs")
+    run.add_argument("--job-name", required=True, help="<yyyymmdd>_<dataset>_<agent>-<model>_local_k<attempts>")
+    run.set_defaults(func=run_job)
+    replay = commands.add_parser("replay", help="Replay a Harbor job's tool calls locally and compare.")
+    replay.add_argument("job", type=Path, help="Harbor job directory.")
+    replay.add_argument("-n", "--n-concurrent", type=int, default=16)
+    replay.add_argument("--command-timeout", type=int, default=300)
+    replay.set_defaults(func=replay_job)
+    args = parser.parse_args()
+    if getattr(args, "env_file", None):
+        load_dotenv(args.env_file)
+    asyncio.run(args.func(args))
+
+
+if __name__ == "__main__":
+    main()

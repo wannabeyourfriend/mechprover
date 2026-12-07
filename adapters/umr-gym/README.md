@@ -60,6 +60,48 @@ Flags beyond the required `--output-dir`, `--limit`, `--overwrite` and `--task-i
   tool rejects it on Docker.
 - `--seed`: shuffle before `--limit`.
 
+## Agents and harnesses
+
+The tasks are agent-agnostic: `instruction.md` documents the `umr` command, so any Harbor agent with a
+shell (Terminus-2, mini-swe-agent, Codex) can run them. This package adds two external agents
+(`BaseAgent`: the loop stays outside the sandbox, which keeps `no-network` and lets a trainer see the tokens):
+
+| Agent | Import path | Harness |
+|---|---|---|
+| `umr-tools` | `umr_gym.agent:UMRToolAgent` | UMR harness. Each `umr` subcommand is a native tool (`umr_show`, `umr_step` with the options of `umr step` as arguments, `umr_undo`, `umr_route`) plus `finish`. No shell. At most 32 `umr` calls; malformed calls count. |
+| `umr-direct` | `umr_gym.agent:UMRDirectAgent` | Direct harness. One `submit_route` tool with the whole route; it is saved with `umr submit` without running, and the verifier replays it. |
+
+Both follow Harbor's conventions for custom agents: OpenAI-compatible connection resolved from `-m`,
+`--base-url` and `--api-key-name` (model name passed to LiteLLM verbatim), options through `--ak`
+(`budget`, `temperature`, `top_p`, `max_tokens`, default 32,768 per response including reasoning,
+`command_timeout_sec`, `keep_reasoning`), an ATIF trajectory in `agent/trajectory.json`, and token usage in
+the trial result. The loop, tool schemas and prompts are in `umr_gym/harness.py` (standard library only);
+tool arguments map one to one onto `umr step` arguments (`step_argv`, `step_arguments`).
+
+```bash
+env -u E2B_API_KEY uv run harbor run -p ../../datasets/umr-gym-pilot -a umr_gym.agent:UMRToolAgent \
+  -m openai/deepseek-v4.1-flash --base-url "$TEACHER_BASE_URL" --api-key-name TEACHER_API_KEY --env-file ../../.env \
+  -e umr_gym.e2b:LoginE2BEnvironment --ek prebuilt_template_id=umr-gym-base:0.1.0 -n 8 -o ../../jobs \
+  --job-name 20261207_umr-gym-pilot_umr-tools-deepseek-v4.1-flash_e2b_k1
+```
+
+**Without a sandbox.** `python -m umr_gym.local run` plays the same episode loop on the same task
+directories, but runs `umr` and the verifier from the project venv in a work directory per trial. The
+model still gets only the `umr` tools, so this is safe on the training host and needs no E2B or Docker.
+`python -m umr_gym.local replay <harbor-job>` re-executes every tool call of a Harbor job locally and
+checks that each observation and the final reward are identical (`parity.json`).
+
+```bash
+uv run python -m umr_gym.local run -p ../../datasets/umr-gym-pilot -a umr-tools \
+  -m openai/deepseek-v4.1-flash --base-url "$TEACHER_BASE_URL" --api-key-name TEACHER_API_KEY --env-file ../../.env \
+  -n 16 -o ../../jobs --job-name 20261207_umr-gym-pilot_umr-tools-deepseek-v4.1-flash_local_k1
+uv run python -m umr_gym.local replay ../../jobs/20261207_umr-gym-pilot_umr-tools-deepseek-v4.1-flash_e2b_k1
+```
+
+`uv run pytest` checks the harness on real tasks: every reference step survives the tool-argument round
+trip, the reference routes played through both harnesses earn reward 1.0, and the trajectories pass
+Harbor's ATIF validator.
+
 ## E2B without an API key
 
 `umr_gym.e2b:LoginE2BEnvironment` is Harbor 0.28's E2B environment with one change. When `E2B_API_KEY` is

@@ -82,6 +82,15 @@ def step_from_args(args) -> Step:
     )
 
 
+def parse_step(argv: list[str]) -> Step:
+    """Parse `umr step` arguments; a malformed list raises ValueError instead of exiting."""
+    try:
+        args = build_parser().parse_args(["step", *argv])
+    except SystemExit as exc:
+        raise ValueError(f"invalid umr step arguments {argv}") from exc
+    return step_from_args(args)
+
+
 def load_route(path: Path) -> list[Step]:
     if not path.exists():
         return []
@@ -129,7 +138,25 @@ def build_parser() -> argparse.ArgumentParser:
     step.add_argument("--rule", help="Rule template, e.g. LEWIS_DISSOCIATION.")
     step.add_argument("--geometry", action="append", default=[],
                       help="Stereo hypothesis kind:atoms:orientation:reference_atoms; repeatable.")
+    submit = commands.add_parser("submit", help="Save a whole route without running it (direct harness).")
+    submit.add_argument("file", type=Path, help='JSON {"steps": [[umr step arguments], ...]}.')
     return parser
+
+
+def submit_route(route_path: Path, file: Path) -> int:
+    """Save the parseable prefix of a submitted route; nothing is executed, the grader replays it."""
+    submitted = json.loads(file.read_text())["steps"]
+    steps = []
+    for n, argv in enumerate(submitted, 1):
+        try:
+            steps.append(parse_step(argv))
+        except ValueError as exc:
+            save_route(route_path, steps)
+            print(f"Step {n} could not be parsed ({exc}); saved the first {len(steps)} of {len(submitted)} steps.")
+            return 1
+    save_route(route_path, steps)
+    print(f"Saved {len(steps)} steps.")
+    return 0
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -137,6 +164,8 @@ def main(argv: list[str] | None = None) -> int:
     root = workdir()
     task = json.loads((root / TASK_FILE).read_text())
     route_path = root / ROUTE_FILE
+    if args.command == "submit":
+        return submit_route(route_path, args.file)
     # Only this tool should write the route file; a hand-broken file gets a diagnostic, not a traceback.
     try:
         session = Session(task["start"], load_route(route_path))
