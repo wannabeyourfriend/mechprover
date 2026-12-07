@@ -112,8 +112,10 @@ async def run_job(args) -> None:
         # Concurrency and timeouts may change on resume; everything that shapes a trial must not.
         free = {"runner", "n_concurrent", "command_timeout"}
         saved = json.loads((job / "config.json").read_text())
-        if {k: v for k, v in saved.items() if k not in free} != {k: v for k, v in config.items() if k not in free}:
-            raise SystemExit(f"--resume needs the same arguments as the original run of {job}")
+        # Options added since the job started are absent from its config and count as their defaults (None).
+        changed = sorted(k for k in (set(saved) | set(config)) - free if saved.get(k) != config.get(k))
+        if changed:
+            raise SystemExit(f"--resume needs the same arguments as the original run of {job}; differs: {changed}")
     else:
         job.mkdir(parents=True)
         (job / "config.json").write_text(json.dumps({"runner": "umr_gym.local", **config}, indent=2) + "\n")
