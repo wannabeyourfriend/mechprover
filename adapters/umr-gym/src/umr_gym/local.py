@@ -13,13 +13,16 @@ from dotenv import load_dotenv
 
 from umr_gym.adapter import REPO
 from umr_gym.agent import litellm_completer, trajectory, write_trajectory
-from umr_gym.harness import BUDGET, command_argv, observation, run_episode, step_argv
+from umr_gym.harness import (BUDGET, MAX_ROLLBACKS, ToolUnavailable, command_argv, observation, run_episode,
+                             step_argv)
 
 # The project venv holds the executor; the same `umr` command and verifier run in the task image.
 UMR = REPO / ".venv" / "bin" / "umr"
 PYTHON = REPO / ".venv" / "bin" / "python"
 MODES = {"umr-tools": "umr", "umr-direct": "direct"}
-NOT_EXECUTED = ("Not run:", "Invalid call", "Episode finished.")
+# Jobs started before these options existed ran without rollbacks and without a final-answer turn.
+LEGACY = {"max_rollbacks": 0, "final_answer": False}
+NOT_EXECUTED = ("Not run:", "Invalid call", "Episode finished.", "Tool error:")
 
 
 async def run_process(argv: list[str], env: dict[str, str] | None = None, timeout: int = 300) -> tuple[str, str, int]:
@@ -42,7 +45,10 @@ class LocalBackend:
         self.env = {**os.environ, "UMR_WORKDIR": str(app)}
 
     async def execute(self, argv: list[str]) -> str:
-        stdout, stderr, _ = await run_process([str(UMR), *argv], self.env, self.timeout)
+        stdout, stderr, code = await run_process([str(UMR), *argv], self.env, self.timeout)
+        # A rejected step exits 1 with the executor's answer; a timeout or a traceback means `umr` itself failed.
+        if code == 124 or "Traceback (most recent call last)" in stderr:
+            raise ToolUnavailable(observation(stdout, stderr)[-2000:])
         return observation(stdout, stderr)
 
     async def submit(self, steps: list[list[str]]) -> str:
@@ -70,7 +76,7 @@ def tasks_in(path: Path, task_ids: list[str] | None, limit: int | None) -> list[
 
 
 async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, complete, budget: int,
-                    timeout: int) -> dict:
+                    timeout: int, max_rollbacks: int, final_answer: bool) -> dict:
     if (trial_dir / "result.json").exists():
         result = json.loads((trial_dir / "result.json").read_text())
         if not result["exception"]:
@@ -83,7 +89,8 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
     started, episode, exception = time.time(), None, None
     try:
         episode = await run_episode((task_dir / "instruction.md").read_text(), complete, mode=MODES[agent],
-                                    execute=backend.execute, submit=backend.submit, budget=budget)
+                                    execute=backend.execute, submit=backend.submit, budget=budget,
+                                    max_rollbacks=max_rollbacks, final_answer=final_answer)
         write_trajectory(trial_dir / "agent" / "trajectory.json",
                          trajectory(episode, agent_name=agent, model=model, session_id=trial_dir.name, budget=budget))
     except Exception as exc:  # recorded per trial; the job continues
@@ -99,6 +106,9 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
               "seconds": round(time.time() - started, 1),
               "stop_reason": episode.stop_reason if episode else None,
               "n_calls": episode.n_calls if episode else None, "n_turns": len(episode.turns) if episode else None,
+              "final_answer": episode.final_answer if episode else None,
+              "rollbacks": dict(episode.rollbacks) if episode else None,
+              "tool_retries": episode.tool_retries if episode else None,
               "usage": episode.usage() if episode else None}
     (trial_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
     return result
@@ -113,8 +123,10 @@ async def run_job(args) -> None:
         # Concurrency and timeouts may change on resume; everything that shapes a trial must not.
         free = {"runner", "n_concurrent", "command_timeout"}
         saved = json.loads((job / "config.json").read_text())
-        # Options added since the job started are absent from its config and count as their defaults (None).
-        changed = sorted(k for k in (set(saved) | set(config)) - free if saved.get(k) != config.get(k))
+        # Options added since the job started are absent from its config: they count as the behavior the job ran
+        # with (LEGACY), or as None for options that only name inputs.
+        changed = sorted(k for k in (set(saved) | set(config)) - free
+                         if saved.get(k, LEGACY.get(k)) != config.get(k))
         if changed:
             raise SystemExit(f"--resume needs the same arguments as the original run of {job}; differs: {changed}")
     else:
@@ -131,7 +143,7 @@ async def run_job(args) -> None:
     async def one(task_dir: Path, attempt: int) -> dict:
         async with gate:
             return await run_trial(task_dir, job / f"{task_dir.name}__{attempt}", args.agent, args.model, complete,
-                                   args.budget, args.command_timeout)
+                                   args.budget, args.command_timeout, args.max_rollbacks, args.final_answer)
 
     results = await asyncio.gather(*(one(t, i) for t in tasks for i in range(args.n_attempts)))
     # Infrastructure failures (endpoint errors) are rerun, not scored as model failures.
@@ -143,6 +155,8 @@ async def run_job(args) -> None:
                "exceptions": [r["trial_name"] for r in results if r["exception"]],
                "verifier_errors": [r["trial_name"] for r in results if r.get("verifier_error")],
                "stop_reasons": dict(Counter(r["stop_reason"] for r in results)),
+               "final_answers": dict(Counter(r.get("final_answer") for r in results)),
+               "rollbacks": dict(sum((Counter(r.get("rollbacks") or {}) for r in results), Counter())),
                "usage": {k: sum((r["usage"] or {}).get(k) or 0 for r in results)
                          for k in ("prompt_tokens", "completion_tokens", "cost_usd")}}
     (job / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -244,7 +258,11 @@ def main() -> None:
     run.add_argument("-l", "--limit", type=int)
     run.add_argument("--task-ids", nargs="+")
     run.add_argument("--task-ids-file", type=Path, help="File with one task id per line.")
-    run.add_argument("--budget", type=int, default=BUDGET)
+    run.add_argument("--budget", type=int, default=BUDGET, help="umr calls per episode")
+    run.add_argument("--max-rollbacks", type=int, default=MAX_ROLLBACKS,
+                     help="Consecutive re-samples of a response the harness cannot use; 0 answers it at once")
+    run.add_argument("--final-answer", action=argparse.BooleanOptionalAction, default=True,
+                     help="Ask for the complete route when the tool loop ends without finish")
     run.add_argument("--temperature", type=float)
     run.add_argument("--top-p", type=float)
     run.add_argument("--max-tokens", type=int, default=32768, help="Per response, reasoning included.")

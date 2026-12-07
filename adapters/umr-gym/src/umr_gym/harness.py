@@ -1,14 +1,36 @@
 import argparse
+import asyncio
 import json
+from collections import Counter
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
 # Standard library only: the Harbor agent, the local runner and the RL environment all import this module.
 
-BUDGET = 32
+BUDGET = 128  # umr calls per episode; served with the model's native 262,144-token context
 MAX_OBSERVATION_CHARS = 20_000
 MAX_FORMAT_ERRORS = 3
+# Auto-healing as in MiroThinker's orchestrator (apps/miroflow-agent): a response the harness cannot use (no tool
+# call, a call that cannot run, a step identical to one rejected on the unchanged state) is discarded and the turn
+# re-sampled, up to MAX_ROLLBACKS times in a row; after that the response is answered with feedback instead.
+MAX_ROLLBACKS = 5
+# When the loop ends without `finish`, one more turn asks for the final answer: the complete route through
+# submit_route, re-asked up to FINAL_ANSWER_RETRIES times. If the history no longer fits, all but the last
+# KEEP_TOOL_RESULTS tool results and older reasoning are dropped from what the model sees.
+FINAL_ANSWER_RETRIES = 3
+KEEP_TOOL_RESULTS = 5
+TOOL_RETRIES = 3  # attempts when `umr` itself fails to run (timeout, crash), with backoff
+OMITTED = "Tool result omitted to save tokens."
+FINAL_REASONS = {
+    "budget": "You have used all {budget} umr calls.",
+    "context": "The conversation has reached the model's context limit.",
+    "no_tool_call": "Your recent responses contained no tool call.",
+    "max_turns": "The episode has reached its turn limit.",
+}
+FINAL_ANSWER = ("{reason} No more umr calls will run. Give your final answer now: call submit_route once with the "
+                "complete mechanism, every step in order from the starting inventory to the recorded product, "
+                "including the steps already accepted. Do not call any other tool.")
 
 # One row per `umr step` option, in the order mechprover.env.tool.step_argv writes them.
 # (tool argument, umr flag, JSON type, description); `moves` is the positional argument.
@@ -179,6 +201,10 @@ class ContextExceeded(Exception):
     """Raised by a completer when the conversation no longer fits the model's context."""
 
 
+class ToolUnavailable(Exception):
+    """Raised by a backend when `umr` itself did not run (timeout, crash), as opposed to the executor's answer."""
+
+
 Complete = Callable[[list[dict], list[dict]], Awaitable[Completion]]
 Execute = Callable[[list[str]], Awaitable[str]]
 Submit = Callable[[list[list[str]]], Awaitable[str]]
@@ -189,6 +215,7 @@ class Turn:
     completion: Completion
     calls: list[tuple[ToolCall, dict | None, str]]  # (call, parsed arguments, observation)
     hint: str | None = None  # reminder sent after a turn without a tool call
+    prompt: str | None = None  # user message sent before this turn (the final-answer request)
 
 
 @dataclass
@@ -197,11 +224,16 @@ class Episode:
     messages: list[dict]
     turns: list[Turn] = field(default_factory=list)
     n_calls: int = 0
-    stop_reason: str = ""
+    stop_reason: str = ""  # why the tool loop ended
+    final_answer: str | None = None  # "submitted" or "failed" when a final answer was requested
+    rollbacks: Counter = field(default_factory=Counter)  # discarded responses by cause
+    discarded: list[Completion] = field(default_factory=list)
+    tool_retries: int = 0
 
     def usage(self) -> dict[str, float]:
         keys = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd")
-        return {k: sum(t.completion.usage.get(k) or 0 for t in self.turns) for k in keys}
+        completions = [t.completion for t in self.turns] + self.discarded
+        return {k: sum(c.usage.get(k) or 0 for c in completions) for k in keys}
 
 
 def assistant_message(completion: Completion) -> dict:
@@ -223,29 +255,137 @@ def parse_arguments(call: ToolCall) -> dict:
     return arguments
 
 
+def route_argv(arguments: dict) -> list[list[str]]:
+    steps = arguments.get("steps")
+    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
+        raise ValueError("steps must be a list of step objects")
+    return [step_argv(s) for s in steps]
+
+
+def checked(call: ToolCall, names: set[str]) -> dict:
+    """Arguments of a call the backend can run; ValueError (or JSONDecodeError) otherwise."""
+    arguments = parse_arguments(call)
+    if call.name not in names:
+        raise ValueError(f"unknown tool {call.name}")
+    if call.name == "submit_route":
+        route_argv(arguments)
+    elif call.name != "finish":
+        command_argv(call.name, arguments)
+    return arguments
+
+
+def step_key(call: ToolCall, arguments: dict) -> str | None:
+    return json.dumps(arguments, sort_keys=True) if call.name == "umr_step" else None
+
+
+def unusable(completion: Completion, names: set[str], refused: set[str]) -> str | None:
+    """Why the harness would rather re-sample this response, or None."""
+    if not completion.tool_calls:
+        return "truncated" if completion.finish_reason == "length" else "no_tool_call"
+    for call in completion.tool_calls:
+        try:
+            arguments = checked(call, names)
+        except (ValueError, json.JSONDecodeError):
+            return "invalid_call"
+        if step_key(call, arguments) in refused:
+            return "repeated_rejected_step"  # the state is unchanged, so the executor would reject it again
+    return None
+
+
+async def run_tool(execute: Execute, argv: list[str], episode: Episode) -> str:
+    for attempt in range(1, TOOL_RETRIES + 1):
+        try:
+            return await execute(argv)
+        except ToolUnavailable as exc:
+            episode.tool_retries += 1
+            if attempt == TOOL_RETRIES:
+                return f"Tool error: `umr {argv[0]}` failed to run {TOOL_RETRIES} times: {exc}"
+            await asyncio.sleep(2 ** attempt)
+
+
+def compact(messages: list[dict], keep: int) -> list[dict]:
+    """The history with all but the last `keep` tool results omitted and the reasoning of older turns dropped."""
+    tools = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+    assistants = [i for i, m in enumerate(messages) if m["role"] == "assistant"]
+    old_tools, old_assistants = set(tools[:len(tools) - keep]), set(assistants[:len(assistants) - keep])
+    return [{**m, "content": OMITTED} if i in old_tools
+            else {k: v for k, v in m.items() if k not in ("reasoning_content", "reasoning")} if i in old_assistants
+            else m for i, m in enumerate(messages)]
+
+
+async def request_final_answer(episode: Episode, complete: Complete, submit: Submit, budget: int) -> None:
+    """One more turn after the tool loop: the complete route through submit_route, which replaces the route file."""
+    prompt = FINAL_ANSWER.format(reason=FINAL_REASONS[episode.stop_reason].format(budget=budget))
+    history = episode.messages[:-1] if episode.messages[-1]["role"] == "user" else list(episode.messages)
+    if episode.stop_reason == "context":
+        history = compact(history, KEEP_TOOL_RESULTS)
+    history.append({"role": "user", "content": prompt})
+    episode.final_answer = "failed"  # until a usable submission arrives
+    shrunk = False
+    for _ in range(FINAL_ANSWER_RETRIES):
+        try:
+            completion = await complete(history, DIRECT_TOOLS)
+        except ContextExceeded:
+            if shrunk:
+                return
+            history, shrunk = compact(history, 1), True
+            continue
+        call = next((c for c in completion.tool_calls if c.name == "submit_route"), None)
+        try:
+            arguments = checked(call, {"submit_route"}) if call else None
+        except (ValueError, json.JSONDecodeError):
+            arguments = None
+        if arguments is None:
+            episode.rollbacks["final_answer"] += 1
+            episode.discarded.append(completion)
+            continue
+        text = await submit(route_argv(arguments))
+        episode.turns.append(Turn(completion, [(call, arguments, text)], prompt=prompt))
+        episode.messages += [{"role": "user", "content": prompt}, assistant_message(completion),
+                             {"role": "tool", "tool_call_id": call.id, "content": text}]
+        episode.final_answer = "submitted"
+        return
+
+
 async def run_episode(instruction: str, complete: Complete, *, mode: Literal["umr", "direct"],
-                      execute: Execute | None = None, submit: Submit | None = None,
-                      budget: int = BUDGET, max_turns: int | None = None) -> Episode:
-    """One episode of the UMR or direct harness; the backend decides where `umr` runs."""
+                      execute: Execute | None = None, submit: Submit | None = None, budget: int = BUDGET,
+                      max_rollbacks: int = MAX_ROLLBACKS, final_answer: bool = True,
+                      max_turns: int | None = None) -> Episode:
+    """One episode of the UMR or direct harness; the backend decides where `umr` runs.
+
+    max_rollbacks=0 and final_answer=False give the harness of the teacher rollouts before 2026-12-07."""
     tools = UMR_TOOLS if mode == "umr" else DIRECT_TOOLS
+    names = {t["function"]["name"] for t in tools}
     episode = Episode(mode, [{"role": "system", "content": SYSTEM_PROMPTS[mode].format(budget=budget)},
                              {"role": "user", "content": instruction}])
     max_turns = max_turns or (budget + MAX_FORMAT_ERRORS if mode == "umr" else MAX_FORMAT_ERRORS)
-    format_errors = 0
-    while len(episode.turns) < max_turns:
+    format_errors = rollbacks = 0
+    refused: set[str] = set()  # umr_step calls rejected since the state last changed
+    stop = None
+    while stop is None:
+        if len(episode.turns) >= max_turns:
+            stop = "max_turns"
+            break
         try:
             completion = await complete(episode.messages, tools)
         except ContextExceeded:
-            episode.stop_reason = "context_exceeded"
-            return episode
+            stop = "context"
+            break
+        problem = unusable(completion, names, refused)
+        if problem and rollbacks < max_rollbacks:
+            rollbacks += 1
+            episode.rollbacks[problem] += 1
+            episode.discarded.append(completion)
+            continue
+        rollbacks = 0
         episode.messages.append(assistant_message(completion))
         turn = Turn(completion, [])
         episode.turns.append(turn)
         if not completion.tool_calls:
             format_errors += 1
             if format_errors >= MAX_FORMAT_ERRORS:
-                episode.stop_reason = "no_tool_call"
-                return episode
+                stop = "no_tool_call"
+                break
             end = "finish" if mode == "umr" else "submit_route"
             turn.hint = (f"Your response reached the token limit before a tool call. Respond with a tool call; "
                          f"call {end} to end." if completion.finish_reason == "length"
@@ -253,39 +393,33 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
             episode.messages.append({"role": "user", "content": turn.hint})
             continue
         format_errors = 0
-        stop = None
         for call in completion.tool_calls:
             arguments, text = None, None
             try:
-                arguments = parse_arguments(call)
-                if call.name == "finish" and mode == "umr":
+                arguments = checked(call, names)
+                if call.name == "finish":
                     stop, text = "finish", "Episode finished."
-                elif call.name == "submit_route" and mode == "direct":
-                    steps = arguments.get("steps")
-                    if not isinstance(steps, list) or not all(isinstance(s, dict) for s in steps):
-                        raise ValueError("steps must be a list of step objects")
-                    text = await submit([step_argv(s) for s in steps])
-                    stop = "submitted"
-                elif call.name in {t["function"]["name"] for t in tools}:
-                    if stop or episode.n_calls >= budget:
-                        text = "Not run: the episode already ended." if stop else f"Not run: the budget of {budget} umr calls is used up."
-                    else:
-                        argv = command_argv(call.name, arguments)
-                        episode.n_calls += 1
-                        text = await execute(argv)
+                elif call.name == "submit_route":
+                    text, stop = await submit(route_argv(arguments)), "submitted"
+                elif stop or episode.n_calls >= budget:
+                    text = ("Not run: the episode already ended." if stop
+                            else f"Not run: the budget of {budget} umr calls is used up.")
                 else:
-                    raise ValueError(f"unknown tool {call.name}")
+                    episode.n_calls += 1
+                    text = await run_tool(execute, command_argv(call.name, arguments), episode)
+                    if text.startswith(("ACCEPTED", "Reverted")):
+                        refused.clear()
+                    elif text.startswith("REJECTED") and (key := step_key(call, arguments)):
+                        refused.add(key)
             except (ValueError, json.JSONDecodeError) as exc:
                 if mode == "umr" and call.name.startswith("umr_"):
                     episode.n_calls += 1  # malformed calls count against the budget, so they cannot loop forever
                 text = f"Invalid call to {call.name}: {exc}"
             turn.calls.append((call, arguments, text))
             episode.messages.append({"role": "tool", "tool_call_id": call.id, "content": text})
-        if stop:
-            episode.stop_reason = stop
-            return episode
-        if mode == "umr" and episode.n_calls >= budget:
-            episode.stop_reason = "budget"
-            return episode
-    episode.stop_reason = "max_turns"
+        if stop is None and mode == "umr" and episode.n_calls >= budget:
+            stop = "budget"
+    episode.stop_reason = stop
+    if final_answer and mode == "umr" and stop != "finish":
+        await request_final_answer(episode, complete, submit, budget)
     return episode

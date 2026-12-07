@@ -19,8 +19,8 @@ from harbor.models.trajectories import (Agent, FinalMetrics, Metrics, Observatio
                                         Trajectory)
 from pydantic import Field
 
-from umr_gym.harness import (BUDGET, DIRECT_TOOLS, UMR_TOOLS, Completion, ContextExceeded, Episode, observation,
-                             run_episode)
+from umr_gym.harness import (BUDGET, DIRECT_TOOLS, MAX_ROLLBACKS, UMR_TOOLS, Completion, ContextExceeded, Episode,
+                             ToolUnavailable, observation, run_episode)
 from umr_gym.harness import ToolCall as HarnessToolCall
 
 VERSION = "0.1.0"
@@ -88,6 +88,8 @@ def trajectory(episode: Episode, *, agent_name: str, model: str | None, session_
     steps = [Step(step_id=1, source="system", message=episode.messages[0]["content"]),
              Step(step_id=2, source="user", message=episode.messages[1]["content"])]
     for turn in episode.turns:
+        if turn.prompt:
+            steps.append(Step(step_id=len(steps) + 1, source="user", message=turn.prompt))
         c = turn.completion
         tool_calls = [ToolCall(tool_call_id=call.id, function_name=call.name,
                                arguments=args if args is not None else {},
@@ -114,7 +116,8 @@ def trajectory(episode: Episode, *, agent_name: str, model: str | None, session_
                                    total_cached_tokens=int(usage["cached_tokens"]),
                                    total_cost_usd=usage["cost_usd"] or None, total_steps=len(steps)),
         extra={"mode": episode.mode, "stop_reason": episode.stop_reason, "n_calls": episode.n_calls,
-               "budget": budget})
+               "budget": budget, "final_answer": episode.final_answer, "rollbacks": dict(episode.rollbacks),
+               "tool_retries": episode.tool_retries})
 
 
 def write_trajectory(path: Path, traj: Trajectory) -> None:
@@ -124,6 +127,9 @@ def write_trajectory(path: Path, traj: Trajectory) -> None:
 
 class UMRAgentOptions(AgentOptions):
     budget: int = Field(default=BUDGET, description="Maximum umr calls per episode.")
+    max_rollbacks: int = Field(default=MAX_ROLLBACKS, description="Consecutive re-samples of an unusable response.")
+    final_answer: bool = Field(default=True, description="Ask for the complete route when the tool loop ends "
+                                                         "without finish.")
     temperature: float | None = Field(default=None, description="Sampling temperature; provider default if unset.")
     top_p: float | None = Field(default=None, description="Nucleus sampling; provider default if unset.")
     max_tokens: int = Field(default=32768, description="Maximum tokens per model response, reasoning included.")
@@ -173,7 +179,12 @@ class UMRToolAgent(BaseAgent):
         timeout = self.options.command_timeout_sec
 
         async def execute(argv: list[str]) -> str:
-            result = await environment.exec(command=shlex.join(["umr", *argv]), timeout_sec=timeout)
+            try:
+                result = await environment.exec(command=shlex.join(["umr", *argv]), timeout_sec=timeout)
+            except Exception as exc:  # the sandbox, not the executor, failed; the harness retries
+                raise ToolUnavailable(f"{type(exc).__name__}: {exc}") from exc
+            if result.return_code == 124 or "Traceback (most recent call last)" in (result.stderr or ""):
+                raise ToolUnavailable(observation(result.stdout or "", result.stderr or "")[-2000:])
             return observation(result.stdout or "", result.stderr or "")
 
         async def submit(steps: list[list[str]]) -> str:
@@ -184,7 +195,8 @@ class UMRToolAgent(BaseAgent):
             return await execute(["submit", "/tmp/umr_submission.json"])
 
         episode = await run_episode(instruction, self.completer(), mode=self.MODE, execute=execute, submit=submit,
-                                    budget=self.options.budget)
+                                    budget=self.options.budget, max_rollbacks=self.options.max_rollbacks,
+                                    final_answer=self.options.final_answer)
         traj = trajectory(episode, agent_name=self.name(), model=self.model_name, session_id=self.session_id,
                           budget=self.options.budget)
         write_trajectory(self.logs_dir / "trajectory.json", traj)
@@ -194,6 +206,7 @@ class UMRToolAgent(BaseAgent):
         context.n_cache_tokens = int(usage["cached_tokens"])
         context.cost_usd = usage["cost_usd"] or None
         context.metadata = {"stop_reason": episode.stop_reason, "n_calls": episode.n_calls,
+                            "final_answer": episode.final_answer, "rollbacks": dict(episode.rollbacks),
                             "n_turns": len(episode.turns), "mode": self.MODE}
 
 

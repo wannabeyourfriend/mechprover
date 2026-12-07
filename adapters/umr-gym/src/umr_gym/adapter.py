@@ -6,6 +6,8 @@ import shutil
 import tomllib
 from pathlib import Path
 
+from umr_gym.harness import BUDGET
+
 TEMPLATE_DIR = Path(__file__).parent / "task-template"
 REPO = Path(__file__).resolve().parents[4]
 DEFAULT_TASKS = REPO / "outputs" / "clean" / "v1" / "tasks.jsonl.gz"
@@ -59,7 +61,7 @@ class UMRGymAdapter:
         tasks_file: Path = DEFAULT_TASKS,
         splits: list[str] | None = None,
         image: str | None = None,
-        budget: int = 32,
+        budget: int = BUDGET,
         network_mode: str = "no-network",
         seed: int | None = None,
     ):
