@@ -1,8 +1,10 @@
 import argparse
 import json
+from collections import Counter
 from pathlib import Path
 
 from mechprover.env.executor import Session, Step, contains, product_species, skeleton_species, species
+from mechprover.eval.fukuyama_matching import checkpoints_matched
 
 # Fixed scale of the count variant: p90 of checks per train-side route, as T1 does (instruction.md 6.4).
 S_FIXED = 8.0
@@ -96,7 +98,29 @@ def score_steps(reference: dict, steps: list[Step], load_error: str | None = Non
     }
     report = {"checks": dict(checks), "matched": matched, "reference_intermediates": k,
               "stereo_required": stereo_required, "error": error}
+    if "fukuyama" in reference:
+        metrics |= fukuyama_metrics(reference["fukuyama"], states if replay_ok else [])
     return metrics, report
+
+
+def step_products(states) -> list[tuple[list[str], list[str]]]:
+    """Species each step formed (with and without stereo), as the predicted products of that step."""
+    out = []
+    for before, after in zip(states, states[1:]):
+        formed = [(Counter(species(after, s)) - Counter(species(before, s))).elements() for s in (True, False)]
+        out.append(tuple(list(f) for f in formed))
+    return out
+
+
+def fukuyama_metrics(reference: dict, states) -> dict:
+    """FukuyamaBench's own score: its checkpoints matched in order by the species each route step formed.
+
+    Stereo marks are compared only when the reference writes them, as the benchmark's SMILES mostly omit them."""
+    stereo = any(c in p["smiles"] for step in reference["steps"] for p in step for c in "@/\\")
+    pathway = [with_stereo if stereo else flat for with_stereo, flat in step_products(states)]
+    total = len(reference["checkpoints"])
+    matched = checkpoints_matched(pathway, reference["steps"], reference["checkpoints"])
+    return {"fukuyama_exact": float(matched == total), "fukuyama_checkpoints": matched / total}
 
 
 def main() -> int:

@@ -123,8 +123,9 @@ class UMRGymAdapter:
         task = {"task_id": row["task_id"], "start": row["start"], "product_smiles": row["product_smiles"]}
         (environment / "task.json").write_text(json.dumps(task))
         (environment / "route.json").write_text(json.dumps({"steps": []}))
+        # reference_extra carries benchmark-specific scoring data, such as FukuyamaBench's checkpoints.
         reference = {"start": row["start"], "product_smiles": row["product_smiles"],
-                     "intermediates": row["intermediates"]}
+                     "intermediates": row["intermediates"], **row.get("reference_extra", {})}
         (target / "tests" / "reference.json").write_text(json.dumps(reference))
         for script in ("solution/solve.sh", "tests/test.sh"):
             (target / script).chmod(0o755)
