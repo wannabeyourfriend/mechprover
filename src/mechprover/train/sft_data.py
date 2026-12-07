@@ -50,8 +50,8 @@ def task_dir_of(job: Path, trial: Path) -> Path:
     return Path(json.loads((trial / "config.json").read_text())["task"]["path"])
 
 
-def collect(jobs: list[Path], min_reward: float, per_task: int) -> tuple[list[dict], Counter]:
-    stats, by_task = Counter(), {}
+def accepted_trials(jobs: list[Path], min_reward: float, stats: Counter):
+    """Yields (job, trial, split, rewards, trajectory) of every train trial that reached min_reward."""
     for job in jobs:
         for trial in sorted(p for p in job.iterdir() if (p / "agent" / "trajectory.json").exists()):
             stats["trials"] += 1
@@ -65,13 +65,18 @@ def collect(jobs: list[Path], min_reward: float, per_task: int) -> tuple[list[di
             if meta["split"] not in TRAIN_SPLITS:
                 stats[f"skipped_{meta['split']}"] += 1
                 continue
-            traj = json.loads((trial / "agent" / "trajectory.json").read_text())
-            record = {"task_id": trial.name.rsplit("__", 1)[0], "trial": f"{job.name}/{trial.name}",
-                      "split": meta["split"], "teacher": traj["agent"].get("model_name"),
-                      "harness": traj["extra"]["mode"], "rewards": rewards,
-                      "n_calls": traj["extra"]["n_calls"], "tools": traj["agent"]["tool_definitions"],
-                      "messages": chat_messages(traj)}
-            by_task.setdefault(record["task_id"], []).append(record)
+            yield job, trial, meta["split"], rewards, json.loads((trial / "agent" / "trajectory.json").read_text())
+
+
+def collect(jobs: list[Path], min_reward: float, per_task: int) -> tuple[list[dict], Counter]:
+    stats, by_task = Counter(), {}
+    for job, trial, split, rewards, traj in accepted_trials(jobs, min_reward, stats):
+        record = {"task_id": trial.name.rsplit("__", 1)[0], "trial": f"{job.name}/{trial.name}",
+                  "split": split, "teacher": traj["agent"].get("model_name"),
+                  "harness": traj["extra"]["mode"], "rewards": rewards,
+                  "n_calls": traj["extra"]["n_calls"], "tools": traj["agent"]["tool_definitions"],
+                  "messages": chat_messages(traj)}
+        by_task.setdefault(record["task_id"], []).append(record)
     records = []
     for task_records in by_task.values():
         # Shortest accepted routes first: fewer calls means fewer detours for the student to imitate.
