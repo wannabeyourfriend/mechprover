@@ -8,6 +8,7 @@ import gzip
 import json
 import os
 import re
+import shutil
 from pathlib import Path
 
 import torch
@@ -47,7 +48,8 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="SFT of the student on accepted teacher rollouts.")
     parser.add_argument("--data", type=Path, required=True, help="JSONL(.gz) from mechprover.train.sft_data")
     parser.add_argument("--model", required=True, help="Base checkpoint directory")
-    parser.add_argument("--out", type=Path, required=True, help="Output directory (weights only)")
+    parser.add_argument("--out", type=Path, required=True, help="Trainer output: fp32 weights (put it on /dev/shm)")
+    parser.add_argument("--export", type=Path, required=True, help="bf16 checkpoint for serving and the next stage")
     parser.add_argument("--run-name", required=True)
     parser.add_argument("--max-length", type=int, default=32768)
     parser.add_argument("--epochs", type=float, default=2)
@@ -76,8 +78,14 @@ def main() -> None:
     trainer.train()
     trainer.save_model(str(args.out))
     if trainer.is_world_process_zero():
-        tokenizer.save_pretrained(str(args.out))
-        (args.out / "sft_data_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
+        # FSDP saves the fp32 master weights; the next stage and vLLM take bf16, at half the disk.
+        export = AutoModelForImageTextToText.from_pretrained(args.out, dtype=torch.bfloat16)
+        export.save_pretrained(args.export)
+        tokenizer.save_pretrained(args.export)
+        for name in ("preprocessor_config.json", "video_preprocessor_config.json"):
+            if (Path(args.model) / name).exists():
+                shutil.copy(Path(args.model) / name, args.export / name)
+        (args.export / "sft_data_stats.json").write_text(json.dumps(stats, indent=2) + "\n")
 
 
 if __name__ == "__main__":
