@@ -120,9 +120,9 @@ async def run_job(args) -> None:
     if job.exists():
         if not args.resume:
             raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9); --resume continues it")
-        # Concurrency, timeouts and the endpoint's address may change on resume (a job can move to another host or
-        # port with the same served model); everything that shapes a trial must not.
-        free = {"runner", "n_concurrent", "command_timeout", "base_url", "request_timeout"}
+        # Concurrency, timeouts, the endpoint's address and the spelling of the jobs directory may change on resume (a
+        # job can move to another host or port with the same served model); everything that shapes a trial must not.
+        free = {"runner", "n_concurrent", "command_timeout", "base_url", "request_timeout", "jobs_dir"}
         saved = json.loads((job / "config.json").read_text())
         # Options added since the job started are absent from its config: they count as the behavior the job ran
         # with (LEGACY), or as None for options that only name inputs.
