@@ -13,6 +13,8 @@ from pathlib import Path
 
 import torch
 from datasets import Dataset
+from safetensors import safe_open
+from safetensors.torch import save_file
 from transformers import AutoModelForImageTextToText, AutoTokenizer
 from trl import SFTConfig, SFTTrainer
 
@@ -42,6 +44,26 @@ def load(path: Path, tokenizer, max_length: int, limit: int | None) -> tuple[Dat
              "tokens": sum(len(r["input_ids"]) for r in kept),
              "assistant_tokens": sum(sum(t != -100 for t in r["labels"]) for r in kept)}
     return Dataset.from_list(kept).remove_columns("task_id"), stats
+
+
+def carry_over(base: Path, export: Path) -> list[str]:
+    """Copy the base weights the training model does not hold (Qwen3.5's MTP head) into the export.
+
+    vLLM's speculative decoding loads the MTP head as its drafter; drafts are accepted by rejection sampling, so the
+    served distribution stays the trained model's."""
+    weight_map = json.loads((base / "model.safetensors.index.json").read_text())["weight_map"]
+    with safe_open(export / "model.safetensors", "pt") as f:
+        have = set(f.keys())
+    missing = sorted(set(weight_map) - have)
+    tensors = {}
+    for name in missing:
+        with safe_open(base / weight_map[name], "pt") as f:
+            tensors[name] = f.get_tensor(name)
+    save_file(tensors, export / "model-base-carryover.safetensors", metadata={"format": "pt"})
+    index = {"metadata": {}, "weight_map": {**{k: "model.safetensors" for k in sorted(have)},
+                                           **{k: "model-base-carryover.safetensors" for k in missing}}}
+    (export / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n")
+    return missing
 
 
 def main() -> None:
@@ -81,6 +103,7 @@ def main() -> None:
         # FSDP saves the fp32 master weights; the next stage and vLLM take bf16, at half the disk.
         export = AutoModelForImageTextToText.from_pretrained(args.out, dtype=torch.bfloat16)
         export.save_pretrained(args.export)
+        carry_over(Path(args.model), args.export)
         tokenizer.save_pretrained(args.export)
         for name in ("preprocessor_config.json", "video_preprocessor_config.json"):
             if (Path(args.model) / name).exists():
