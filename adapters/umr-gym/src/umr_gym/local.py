@@ -71,9 +71,11 @@ def tasks_in(path: Path, task_ids: list[str] | None, limit: int | None) -> list[
 async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, complete, budget: int,
                     timeout: int) -> dict:
     if (trial_dir / "result.json").exists():
-        return json.loads((trial_dir / "result.json").read_text())
+        result = json.loads((trial_dir / "result.json").read_text())
+        if not result["exception"]:
+            return result
     if trial_dir.exists():
-        shutil.rmtree(trial_dir)  # cut off mid-run: start the trial over
+        shutil.rmtree(trial_dir)  # cut off mid-run or failed on the endpoint: start the trial over
     app = trial_dir / "app"
     shutil.copytree(task_dir / "environment", app)
     backend = LocalBackend(app, timeout)
@@ -113,7 +115,8 @@ async def run_job(args) -> None:
     complete = litellm_completer(args.model, api_base=args.base_url, credentials=credentials,
                                  temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens,
                                  keep_reasoning=True, extra_body=json.loads(args.extra_body) if args.extra_body else None)
-    tasks = tasks_in(args.path, args.task_ids, args.limit)
+    task_ids = args.task_ids or (args.task_ids_file.read_text().split() if args.task_ids_file else None)
+    tasks = tasks_in(args.path, task_ids, args.limit)
     gate = asyncio.Semaphore(args.n_concurrent)
 
     async def one(task_dir: Path, attempt: int) -> dict:
@@ -202,6 +205,7 @@ def main() -> None:
     run.add_argument("-n", "--n-concurrent", type=int, default=8)
     run.add_argument("-l", "--limit", type=int)
     run.add_argument("--task-ids", nargs="+")
+    run.add_argument("--task-ids-file", type=Path, help="File with one task id per line.")
     run.add_argument("--budget", type=int, default=BUDGET)
     run.add_argument("--temperature", type=float)
     run.add_argument("--top-p", type=float)
