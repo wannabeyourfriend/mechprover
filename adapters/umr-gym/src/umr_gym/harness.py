@@ -231,6 +231,7 @@ class Completion:
     usage: dict[str, Any] = field(default_factory=dict)  # prompt_tokens, completion_tokens, cached_tokens, cost_usd
     message: dict[str, Any] | None = None  # the provider's own assistant message, kept verbatim in the history
     finish_reason: str | None = None  # "length" when the response hit the token limit
+    forced_close: str | None = None  # "length" or "loop_detected" when thinking was force-closed
 
 
 class ContextExceeded(Exception):
@@ -263,6 +264,7 @@ class Episode:
     stop_reason: str = ""  # why the tool loop ended
     final_answer: str | None = None  # "submitted" or "failed" when a final answer was requested
     rollbacks: Counter = field(default_factory=Counter)  # discarded responses by cause
+    forced_closes: Counter = field(default_factory=Counter)  # turns where thinking was force-closed by cause
     discarded: list[Completion] = field(default_factory=list)
     tool_retries: int = 0
 
@@ -409,8 +411,16 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
         except ContextExceeded:
             stop = "context"
             break
+        if completion.forced_close:
+            episode.forced_closes[completion.forced_close] += 1
         problem = unusable(completion, names, refused)
-        if problem and rollbacks < max_rollbacks:
+        # Do not burn expensive rollbacks on a turn that already hit the token limit (especially after force-close).
+        if problem and problem != "truncated" and rollbacks < max_rollbacks:
+            rollbacks += 1
+            episode.rollbacks[problem] += 1
+            episode.discarded.append(completion)
+            continue
+        if problem == "truncated" and not completion.forced_close and rollbacks < max_rollbacks:
             rollbacks += 1
             episode.rollbacks[problem] += 1
             episode.discarded.append(completion)

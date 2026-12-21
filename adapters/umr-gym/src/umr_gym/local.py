@@ -20,8 +20,8 @@ from umr_gym.harness import (BUDGET, MAX_ROLLBACKS, ToolUnavailable, command_arg
 UMR = REPO / ".venv" / "bin" / "umr"
 PYTHON = REPO / ".venv" / "bin" / "python"
 MODES = {"umr-tools": "umr", "umr-direct": "direct"}
-# Jobs started before these options existed ran without rollbacks and without a final-answer turn.
-LEGACY = {"max_rollbacks": 0, "final_answer": False}
+# Jobs started before these options existed ran without rollbacks, without a final-answer turn, and without force-close.
+LEGACY = {"max_rollbacks": 0, "final_answer": False, "force_close_thinking": False, "loop_detect": False}
 NOT_EXECUTED = ("Not run:", "Invalid call", "Episode finished.", "Tool error:")
 
 
@@ -108,6 +108,7 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
               "n_calls": episode.n_calls if episode else None, "n_turns": len(episode.turns) if episode else None,
               "final_answer": episode.final_answer if episode else None,
               "rollbacks": dict(episode.rollbacks) if episode else None,
+              "forced_closes": dict(episode.forced_closes) if episode else None,
               "tool_retries": episode.tool_retries if episode else None,
               "usage": episode.usage() if episode else None}
     (trial_dir / "result.json").write_text(json.dumps(result, indent=2) + "\n")
@@ -116,7 +117,8 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
 
 async def run_job(args) -> None:
     job = args.jobs_dir / args.job_name
-    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in {"func", "resume"}}
+    config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
+              if k not in {"func", "resume", "allow_resume_override"}}
     if MODES[args.agent] == "direct":
         config["direct_prompt_version"] = 2
     if job.exists():
@@ -132,7 +134,7 @@ async def run_job(args) -> None:
         # with (LEGACY), or as None for options that only name inputs.
         changed = sorted(k for k in (set(saved) | set(config)) - free
                          if saved.get(k, LEGACY.get(k)) != config.get(k))
-        if changed:
+        if changed and not args.allow_resume_override:
             raise SystemExit(f"--resume needs the same arguments as the original run of {job}; differs: {changed}")
     else:
         job.mkdir(parents=True)
@@ -141,7 +143,8 @@ async def run_job(args) -> None:
     complete = litellm_completer(args.model, api_base=args.base_url, credentials=credentials,
                                  temperature=args.temperature, top_p=args.top_p, max_tokens=args.max_tokens,
                                  keep_reasoning=True, extra_body=json.loads(args.extra_body) if args.extra_body else None,
-                                 timeout=args.request_timeout)
+                                 timeout=args.request_timeout, force_close_thinking=args.force_close_thinking,
+                                 loop_detect=args.loop_detect)
     task_ids = args.task_ids or (args.task_ids_file.read_text().split() if args.task_ids_file else None)
     tasks = tasks_in(args.path, task_ids, args.limit)
     gate = asyncio.Semaphore(args.n_concurrent)
@@ -163,6 +166,7 @@ async def run_job(args) -> None:
                "stop_reasons": dict(Counter(r["stop_reason"] for r in results)),
                "final_answers": dict(Counter(r.get("final_answer") for r in results)),
                "rollbacks": dict(sum((Counter(r.get("rollbacks") or {}) for r in results), Counter())),
+               "forced_closes": dict(sum((Counter(r.get("forced_closes") or {}) for r in results), Counter())),
                "usage": {k: sum((r["usage"] or {}).get(k) or 0 for r in results)
                          for k in ("prompt_tokens", "completion_tokens", "cost_usd")}}
     (job / "result.json").write_text(json.dumps(summary, indent=2) + "\n")
@@ -269,6 +273,12 @@ def main() -> None:
                      help="Consecutive re-samples of a response the harness cannot use; 0 answers it at once")
     run.add_argument("--final-answer", action=argparse.BooleanOptionalAction, default=True,
                      help="Ask for the complete route when the tool loop ends without finish")
+    run.add_argument("--force-close-thinking", action=argparse.BooleanOptionalAction, default=False,
+                     help="On thinking truncation or loop, close </think> via assistant prefill and generate a tool call")
+    run.add_argument("--loop-detect", action=argparse.BooleanOptionalAction, default=False,
+                     help="Stream reasoning and abort early when a degenerate repetition loop is detected")
+    run.add_argument("--allow-resume-override", action="store_true",
+                     help="Allow --resume when harness options (e.g. max_tokens, force_close_thinking) intentionally differ")
     run.add_argument("--temperature", type=float)
     run.add_argument("--top-p", type=float)
     run.add_argument("--max-tokens", type=int, default=32768, help="Per response, reasoning included.")

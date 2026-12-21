@@ -33,26 +33,164 @@ REQUEST_TIMEOUT = 3600
 # Errors that a retry cannot fix.
 ABORT = (litellm.exceptions.AuthenticationError, litellm.exceptions.NotFoundError,
          litellm.exceptions.PermissionDeniedError, litellm.exceptions.UnsupportedParamsError)
+CLOSE_THINK_NOTE = "\n\nI have thought long enough. I will now output the next tool call directly."
+FORCE_CLOSE_MAX_TOKENS = 2048
+
+
+def detect_repetition_loop(text: str) -> int | None:
+    """Return a clean cutoff index if `text` ends in a degenerate repetition loop, else None.
+
+    Checks both exact periodic suffixes (e.g. a 24-800 char cycle repeated >=4-5x) and a recurring
+    80-char block in the recent 6000-char window. Returns the index before the repeated tail so
+    forced-close thinking keeps only the non-looping reasoning prefix.
+    """
+    n = len(text)
+    if n < 1024:
+        return None
+    tail = text[-6000:]
+    tlen = len(tail)
+    offset = n - tlen
+
+    # 1. Exact periodic suffix loop
+    for p in range(24, min(801, tlen // 4 + 1)):
+        reps = 5 if p < 100 else 4
+        if tlen < p * reps:
+            continue
+        unit = tail[-p:]
+        stripped = unit.strip()
+        if len(stripped) < 20 or len(set(stripped)) < 6:
+            continue
+        if all(tail[tlen - (k + 1) * p : tlen - k * p] == unit for k in range(1, reps)):
+            # Walk back to the earliest contiguous repeat so we keep one copy and drop the loop.
+            k = reps
+            while tlen >= (k + 1) * p and tail[tlen - (k + 1) * p : tlen - k * p] == unit:
+                k += 1
+            return offset + tlen - (k - 1) * p
+
+    # 2. Recurring 80-char chunk in recent window (catches near-periodic anxiety loops)
+    chunk = tail[-80:]
+    if len(chunk.strip()) >= 40 and len(set(chunk)) >= 10 and tail.count(chunk) >= 5:
+        first = tail.find(chunk)
+        return offset + first + 80
+
+    return None
+
+
+def _merge_usage(u1: dict[str, Any], u2: dict[str, Any]) -> dict[str, Any]:
+    out: dict[str, Any] = {}
+    for k in ("prompt_tokens", "completion_tokens", "cached_tokens"):
+        out[k] = (u1.get(k) or 0) + (u2.get(k) or 0)
+    c1, c2 = u1.get("cost_usd"), u2.get("cost_usd")
+    out["cost_usd"] = (c1 or 0) + (c2 or 0) if (c1 is not None or c2 is not None) else None
+    return out
+
+
+def _usage_dict(response, fallback_completion_tokens: int = 0) -> dict[str, Any]:
+    usage = getattr(response, "usage", None)
+    if usage is None:
+        return {"prompt_tokens": 0, "completion_tokens": fallback_completion_tokens, "cached_tokens": 0, "cost_usd": None}
+    details = getattr(usage, "prompt_tokens_details", None)
+    try:
+        cost = litellm.completion_cost(completion_response=response)
+    except Exception:
+        cost = None
+    return {"prompt_tokens": getattr(usage, "prompt_tokens", 0) or 0,
+            "completion_tokens": getattr(usage, "completion_tokens", 0) or fallback_completion_tokens,
+            "cached_tokens": getattr(details, "cached_tokens", None) or 0, "cost_usd": cost}
+
+
+async def _stream_once(kwargs: dict[str, Any], *, loop_detect: bool):
+    """Stream one completion; abort early with finish_reason='loop_detected' if reasoning loops."""
+    stream_kwargs = {**kwargs, "stream": True, "stream_options": {"include_usage": True}}
+    stream = await litellm.acompletion(**stream_kwargs)
+    r_parts: list[str] = []
+    c_parts: list[str] = []
+    tc_map: dict[int, dict[str, str]] = {}
+    finish_reason: str | None = None
+    last_usage_chunk = None
+    r_len = 0
+    next_check = 1024
+    loop_cutoff: int | None = None
+
+    try:
+        async for chunk in stream:
+            if getattr(chunk, "usage", None) is not None:
+                last_usage_chunk = chunk
+            choices = getattr(chunk, "choices", None) or []
+            if not choices:
+                continue
+            ch = choices[0]
+            if getattr(ch, "finish_reason", None):
+                finish_reason = ch.finish_reason
+            delta = ch.delta
+            rc = getattr(delta, "reasoning_content", None) or getattr(delta, "reasoning", None)
+            if rc:
+                r_parts.append(rc)
+                r_len += len(rc)
+                if loop_detect and r_len >= next_check:
+                    next_check = r_len + 256
+                    cutoff = detect_repetition_loop("".join(r_parts))
+                    if cutoff is not None:
+                        loop_cutoff = cutoff
+                        finish_reason = "loop_detected"
+                        break
+            content_delta = getattr(delta, "content", None)
+            if content_delta:
+                c_parts.append(content_delta)
+            for tc in getattr(delta, "tool_calls", None) or []:
+                idx = getattr(tc, "index", 0)
+                entry = tc_map.setdefault(idx, {"id": "", "name": "", "arguments": ""})
+                if getattr(tc, "id", None):
+                    entry["id"] = tc.id
+                fn = getattr(tc, "function", None)
+                if fn is not None:
+                    if getattr(fn, "name", None):
+                        entry["name"] += fn.name
+                    if getattr(fn, "arguments", None):
+                        entry["arguments"] += fn.arguments
+    finally:
+        if loop_cutoff is not None:
+            close = getattr(stream, "aclose", None)
+            if close:
+                try:
+                    await close()
+                except Exception:
+                    pass
+
+    reasoning = "".join(r_parts)
+    if loop_cutoff is not None:
+        reasoning = reasoning[:loop_cutoff]
+    content = "".join(c_parts)
+    calls = [HarnessToolCall(v["id"] or f"call-{i}", v["name"], v["arguments"] or "{}")
+             for i, (_, v) in enumerate(sorted(tc_map.items())) if v["name"]]
+    est_tokens = max(1, (r_len + len(content)) // 4) if last_usage_chunk is None else 0
+    usage = _usage_dict(last_usage_chunk, fallback_completion_tokens=est_tokens)
+    return content, calls, reasoning or None, finish_reason, usage
 
 
 def litellm_completer(model: str, *, api_base: str | None, credentials: dict[str, Any], temperature: float | None,
                       top_p: float | None, max_tokens: int, keep_reasoning: bool,
-                      extra_body: dict[str, Any] | None = None, timeout: float = REQUEST_TIMEOUT):
-    """A harness completer over LiteLLM with native tool calls; extra_body passes provider options (top_k, reasoning)."""
+                      extra_body: dict[str, Any] | None = None, timeout: float = REQUEST_TIMEOUT,
+                      force_close_thinking: bool = False, loop_detect: bool = False,
+                      force_close_max_tokens: int = FORCE_CLOSE_MAX_TOKENS):
+    """A harness completer over LiteLLM with native tool calls; extra_body passes provider options (top_k, reasoning).
 
-    async def complete(messages: list[dict], tools: list[dict]) -> Completion:
-        kwargs: dict[str, Any] = {"model": model, "messages": messages, "tools": tools, "max_tokens": max_tokens,
-                                  "api_base": api_base, "num_retries": 0, "timeout": timeout, **credentials}
-        if extra_body:
-            kwargs["extra_body"] = extra_body
-        if temperature is not None:
-            kwargs["temperature"] = temperature
-        if top_p is not None:
-            kwargs["top_p"] = top_p
+    When `force_close_thinking` is True, a response cut off in thinking (`length` or `loop_detected`) without a tool
+    call is not discarded: thinking is explicitly closed and continued via assistant prefill (`continue_final_message`)
+    so the model immediately emits a tool call using its existing reasoning.
+    """
+
+    async def call_with_retries(kwargs: dict[str, Any], *, stream: bool):
         for attempt in range(1, MAX_RETRIES + 1):
             try:
+                if stream:
+                    return await _stream_once(kwargs, loop_detect=loop_detect)
                 response = await litellm.acompletion(**kwargs)
-                break
+                choice = response.choices[0].message
+                calls = [HarnessToolCall(c.id, c.function.name, c.function.arguments or "{}")
+                         for c in choice.tool_calls or []]
+                reasoning = getattr(choice, "reasoning_content", None) or getattr(choice, "reasoning", None) or None
+                return (choice.content or "", calls, reasoning, response.choices[0].finish_reason, _usage_dict(response))
             except litellm.exceptions.ContextWindowExceededError as exc:
                 raise ContextExceeded(str(exc)) from exc
             except ABORT:
@@ -61,26 +199,45 @@ def litellm_completer(model: str, *, api_base: str | None, credentials: dict[str
                 if attempt == MAX_RETRIES:
                     raise
                 await asyncio.sleep(min(2 ** attempt, MAX_BACKOFF_SEC) * random.uniform(0.5, 1.5))
-        choice = response.choices[0].message
-        calls = [HarnessToolCall(c.id, c.function.name, c.function.arguments or "{}") for c in choice.tool_calls or []]
-        reasoning = getattr(choice, "reasoning_content", None) or None
-        message: dict[str, Any] = {"role": "assistant", "content": choice.content}
+
+    async def complete(messages: list[dict], tools: list[dict]) -> Completion:
+        kwargs: dict[str, Any] = {"model": model, "messages": messages, "tools": tools, "max_tokens": max_tokens,
+                                  "api_base": api_base, "num_retries": 0, "timeout": timeout, **credentials}
+        if extra_body:
+            kwargs["extra_body"] = dict(extra_body)
+        if temperature is not None:
+            kwargs["temperature"] = temperature
+        if top_p is not None:
+            kwargs["top_p"] = top_p
+
+        use_stream = loop_detect
+        content, calls, reasoning, finish_reason, usage = await call_with_retries(kwargs, stream=use_stream)
+        forced_close: str | None = None
+
+        if force_close_thinking and not calls and finish_reason in ("length", "loop_detected") and (reasoning or content):
+            forced_close = finish_reason
+            base_reasoning = (reasoning or content).rstrip()
+            closed_reasoning = base_reasoning + CLOSE_THINK_NOTE
+            prefill_msg = {"role": "assistant", "reasoning_content": closed_reasoning, "content": ""}
+            follow_extra = {**(extra_body or {}), "continue_final_message": True, "add_generation_prompt": False}
+            follow_kwargs = {**kwargs, "messages": [*messages, prefill_msg], "max_tokens": force_close_max_tokens,
+                             "extra_body": follow_extra}
+            f_content, f_calls, _, f_finish, f_usage = await call_with_retries(follow_kwargs, stream=False)
+            reasoning = closed_reasoning
+            content = f_content
+            calls = f_calls
+            finish_reason = f_finish
+            usage = _merge_usage(usage, f_usage)
+
+        message: dict[str, Any] = {"role": "assistant", "content": content or None}
         if calls:
             message["tool_calls"] = [{"id": c.id, "type": "function", "function": {"name": c.name, "arguments": c.arguments}}
                                      for c in calls]
         # Reasoning models with tool calls expect their reasoning back within one task.
         if keep_reasoning and reasoning:
             message["reasoning_content"] = reasoning
-        usage = response.usage
-        details = getattr(usage, "prompt_tokens_details", None)
-        try:
-            cost = litellm.completion_cost(completion_response=response)
-        except Exception:
-            cost = None
-        return Completion(content=choice.content or "", tool_calls=calls, reasoning=reasoning, message=message,
-                          finish_reason=response.choices[0].finish_reason,
-                          usage={"prompt_tokens": usage.prompt_tokens, "completion_tokens": usage.completion_tokens,
-                                 "cached_tokens": getattr(details, "cached_tokens", None) or 0, "cost_usd": cost})
+        return Completion(content=content, tool_calls=calls, reasoning=reasoning, message=message,
+                          finish_reason=finish_reason, usage=usage, forced_close=forced_close)
 
     return complete
 
@@ -120,7 +277,7 @@ def trajectory(episode: Episode, *, agent_name: str, model: str | None, session_
                                    total_cost_usd=usage["cost_usd"] or None, total_steps=len(steps)),
         extra={"mode": episode.mode, "stop_reason": episode.stop_reason, "n_calls": episode.n_calls,
                "budget": budget, "final_answer": episode.final_answer, "rollbacks": dict(episode.rollbacks),
-               "tool_retries": episode.tool_retries})
+               "forced_closes": dict(episode.forced_closes), "tool_retries": episode.tool_retries})
 
 
 def write_trajectory(path: Path, traj: Trajectory) -> None:

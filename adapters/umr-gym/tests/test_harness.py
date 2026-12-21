@@ -191,3 +191,34 @@ def test_tool_failures_are_retried(rows, task_dirs, tmp_path, monkeypatch):
     assert texts[0].startswith("Current state after 0 accepted step(s)")
     assert texts[1] == f"Tool error: `umr show` failed to run {TOOL_RETRIES} times: Command timed out after 300 s."
     assert episode.tool_retries == 5
+
+
+def test_detect_repetition_loop_and_forced_close_avoids_rollback(rows, task_dirs, tmp_path):
+    from umr_gym.agent import detect_repetition_loop
+
+    normal = " ".join(f"Step {i}: consider nucleophilic attack of atom {i} on carbonyl C{i+10}." for i in range(40))
+    assert detect_repetition_loop(normal) is None
+
+    unit = "Wait, let me re-verify the formal charge on oxygen atom 14 and check proton transfer again. "
+    looping = "Initial thought about the substrate. " * 15 + unit * 6
+    cutoff = detect_repetition_loop(looping)
+    assert cutoff is not None and cutoff < len(looping)
+    assert looping[:cutoff].count(unit) <= 1
+
+    # Forced-close turn that still truncates should not burn max_rollbacks; forced_closes is recorded.
+    row = rows[0]
+    completions = iter([
+        Completion(content="", tool_calls=[], reasoning="long reasoning...", finish_reason="length",
+                   forced_close="length", usage={"prompt_tokens": 10, "completion_tokens": 100}),
+        Completion(content="", tool_calls=[ToolCall("c1", "finish", "{}")], reasoning="done",
+                   finish_reason="tool_calls", forced_close="loop_detected",
+                   usage={"prompt_tokens": 10, "completion_tokens": 10}),
+    ])
+
+    async def complete(messages, tools):
+        return next(completions)
+
+    episode, _ = play(task_dirs[row["task_id"]], tmp_path, complete, "umr")
+    assert episode.rollbacks == {}
+    assert episode.forced_closes == {"length": 1, "loop_detected": 1}
+    assert episode.stop_reason == "finish"
