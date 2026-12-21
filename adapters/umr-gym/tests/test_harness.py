@@ -59,6 +59,7 @@ def test_umr_harness_reaches_full_reward_on_reference_routes(rows, task_dirs, tm
         steps = [[("umr_step", step_arguments(argv))] for argv in row["oracle"]]
         script = Script(steps + [[("umr_show", {}), ("finish", {})]])
         episode, rewards = play(task_dirs[row["task_id"]], tmp_path / row["task_id"], script, "umr")
+        assert episode.messages[1]["content"] == (task_dirs[row["task_id"]] / "instruction.md").read_text()
         assert episode.stop_reason == "finish"
         assert episode.n_calls == len(row["oracle"]) + 1
         assert all(text.startswith("ACCEPTED") for turn in episode.turns[:-1] for _, _, text in turn.calls)
@@ -71,6 +72,18 @@ def test_direct_harness_submission_is_replayed_by_the_verifier(rows, task_dirs, 
     for row in rows:
         script = Script([[("submit_route", {"steps": [step_arguments(a) for a in row["oracle"]]})]])
         episode, rewards = play(task_dirs[row["task_id"]], tmp_path / row["task_id"], script, "direct")
+        system, user = (m["content"] for m in episode.messages[:2])
+        assert "submit_route" in system and "submit_route" in user
+        assert "once" in user and "`steps` array" in user
+        for text in ("umr", "terminal", "ACCEPTED", "REJECTED", "/app/route.json", "--phase", "calls"):
+            assert text not in user
+        for text in (row["source"]["name"], row["source"]["recorded_reactants_smiles"],
+                     row["source"]["conditions"], row["product_smiles"], row["initial_state"],
+                     "PAIR(a,b)", "SPLIT(a,b->t)", "SHIFT(a,b,c)", "FISHHOOK", "The grader replays"):
+            assert text in user
+        for phase in row["start"].get("phases") or []:
+            assert phase["phase_id"] in user
+            assert "`phase` field" in user
         assert episode.stop_reason == "submitted"
         assert episode.turns[0].calls[0][2] == f"Saved {len(row['oracle'])} steps."
         assert rewards["reward"] == 1.0, (row["task_id"], rewards)

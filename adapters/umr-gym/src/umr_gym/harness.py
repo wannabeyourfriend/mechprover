@@ -95,12 +95,48 @@ SYSTEM_PROMPTS = {
         "with matching stereochemistry, call finish. You have at most {budget} umr calls."
     ),
     "direct": (
-        "You reconstruct a reaction mechanism without access to the executor: you cannot run `umr`. The task "
-        "below describes the step format of `umr step`. Write the complete route from the starting inventory "
-        "to the recorded product and submit it once with submit_route; each step takes the options of "
-        "`umr step`. The grader replays the submitted route and scores it as the task describes."
+        "Reconstruct the complete reaction mechanism without an interactive executor. "
+        "Submit all elementary steps in order in a single submit_route call. "
+        "The grader replays the route only after submission."
     ),
 }
+
+
+def direct_instruction(instruction: str) -> str:
+    reaction = instruction.index("## Reaction\n")
+    commands = instruction.index("## The `umr` command\n", reaction)
+    facts = instruction[reaction:commands].rstrip()
+    facts = facts.replace("The executor starts from this Lewis structure. Every command",
+                          "Start from this Lewis structure. Every step")
+    facts = facts.replace("`--phase <id>`", "the `phase` field of a step")
+    moves = instruction.index("- `PAIR(a,b)`", commands)
+    example = instruction.index("Example:", moves)
+    grading = instruction.index("- The grader replays", example)
+    return f"""# Reconstruct the complete reaction mechanism
+
+Plan the full route from the starting inventory to the recorded product. No intermediate states or
+feedback will be provided. Call `submit_route` once with a `steps` array containing every elementary
+step in order, including the last step that forms the product.
+
+{facts}
+
+## Step format
+
+Each element of `steps` is a JSON object. Separate electron moves within one `moves` string with `;`.
+
+{instruction[moves:example].rstrip()}
+
+The optional `type` field defaults to `POLAR`. Other types are `PROTON_TRANSFER`, `SN2`, `E2`,
+`E1_IONIZATION`, `E1_ELIMINATION`, `E1CB_DEPROTONATION`, `E1CB_ELIMINATION`, `CARBONYL_ADDITION`,
+`HETEROLYSIS`, `COORDINATION`, `PERICYCLIC` and `SET`.
+Supply required role bindings in `bind`, for example `"acid=37,base=18,hydrogen=38"`.
+Use `/` for several atoms in a role. A named `event` with `roles` or a pericyclic `template` with
+`region` can supply the moves. Use `reverse` for the retro direction, `rule` for a rule template,
+and `geometry` for an array of stereochemical outcomes, one string per stereocenter.
+
+## Rules and scoring
+
+{instruction[grading:]}"""
 
 
 def as_text(name: str, value: Any) -> str:
@@ -356,6 +392,8 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
     max_rollbacks=0 and final_answer=False give the harness of the teacher rollouts before 2026-12-07."""
     tools = UMR_TOOLS if mode == "umr" else DIRECT_TOOLS
     names = {t["function"]["name"] for t in tools}
+    if mode == "direct":
+        instruction = direct_instruction(instruction)
     episode = Episode(mode, [{"role": "system", "content": SYSTEM_PROMPTS[mode].format(budget=budget)},
                              {"role": "user", "content": instruction}])
     max_turns = max_turns or (budget + MAX_FORMAT_ERRORS if mode == "umr" else MAX_FORMAT_ERRORS)
@@ -386,10 +424,10 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
             if format_errors >= MAX_FORMAT_ERRORS:
                 stop = "no_tool_call"
                 break
-            end = "finish" if mode == "umr" else "submit_route"
-            turn.hint = (f"Your response reached the token limit before a tool call. Respond with a tool call; "
-                         f"call {end} to end." if completion.finish_reason == "length"
-                         else f"Respond with a tool call; call {end} to end.")
+            turn.hint = ("Call submit_route once with the complete steps array in order." if mode == "direct"
+                         else "Respond with a tool call; call finish to end.")
+            if completion.finish_reason == "length":
+                turn.hint = "Your response reached the token limit before a tool call. " + turn.hint
             episode.messages.append({"role": "user", "content": turn.hint})
             continue
         format_errors = 0

@@ -117,6 +117,8 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
 async def run_job(args) -> None:
     job = args.jobs_dir / args.job_name
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items() if k not in {"func", "resume"}}
+    if MODES[args.agent] == "direct":
+        config["direct_prompt_version"] = 2
     if job.exists():
         if not args.resume:
             raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9); --resume continues it")
