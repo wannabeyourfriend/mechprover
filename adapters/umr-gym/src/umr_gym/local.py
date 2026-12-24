@@ -125,7 +125,7 @@ async def run_job(args) -> None:
     job = args.jobs_dir / args.job_name
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
               if k not in {"func", "resume", "allow_resume_override"}}
-    actions = Actions.load(args.action_space, args.library, args.skill_count)
+    actions = Actions.load(args.action_space, args.library, args.skill_count, args.macro_only)
     if actions:
         if args.agent != "umr-tools":
             raise ValueError("--action-space requires umr-tools")
@@ -274,6 +274,8 @@ def main() -> None:
     run.add_argument("--action-space", choices=["primitive", "batch", "skill", "recursive"])
     run.add_argument("--library", type=Path)
     run.add_argument("--skill-count", type=int)
+    run.add_argument("--macro-only", action="store_true",
+                     help="Expose only composite Skill calls for skill or recursive rollouts.")
     run.add_argument("-m", "--model", required=True, help="LiteLLM model name, e.g. openai/deepseek-v4.1-flash.")
     run.add_argument("--base-url", help="OpenAI-compatible endpoint.")
     run.add_argument("--api-key-name", help="Environment variable that holds the API key.")

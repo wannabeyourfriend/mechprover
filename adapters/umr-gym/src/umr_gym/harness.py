@@ -213,7 +213,8 @@ def action_tools(actions: Actions) -> list[dict]:
             "type":"object", "properties":{"id":{"type":"string","enum":list(actions.library)},
                 "atoms":{"type":"array","items":{"type":"integer","minimum":1},"uniqueItems":True}},
             "required":["id","atoms"], "additionalProperties":False})
-    return [*UMR_TOOLS, extra]
+    base = [tool for tool in UMR_TOOLS if not (actions.macro_only and tool["function"]["name"] in {"umr_step", "umr_undo"})]
+    return [*base, extra]
 
 
 def command_argv(name: str, arguments: dict, actions: Actions | None = None) -> list[str]:

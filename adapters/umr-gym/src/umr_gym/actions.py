@@ -18,11 +18,12 @@ def bind_slots(steps, values):
 class Actions:
     mode: str
     library: dict
+    macro_only: bool = False
 
     @classmethod
-    def load(cls, mode, path=None, count=None):
+    def load(cls, mode, path=None, count=None, macro_only=False):
         if not mode:
-            if path or count is not None:
+            if path or count is not None or macro_only:
                 raise ValueError("Specify skill mode for a library")
             return None
         if mode in ("batch", "primitive") and not path and count is None:
@@ -33,7 +34,7 @@ class Actions:
         size = count if count is not None else len(items)
         if not 1 <= size <= len(items):
             raise ValueError("Invalid skill count")
-        actions = cls(mode, dict(list(items.items())[:size]))
+        actions = cls(mode, dict(list(items.items())[:size]), macro_only=macro_only)
         if mode == "recursive":
             for key in actions.library:
                 actions.width(key)
@@ -104,10 +105,16 @@ class Actions:
         raise ValueError(f"Unavailable action {name}")
 
     def system(self, budget):
-        prompt = ("Reconstruct the reaction mechanism using the UMR executor. Use umr_step for a single "
-                  "elementary step. Inspect a state with umr_show or the route with umr_route. "
-                  "umr_undo reverts one primitive step. Call finish when the full mechanism is complete "
-                  f"and the recorded product is present. Budget: {budget} primitive operations.")
+        if self.macro_only:
+            prompt = ("Reconstruct the reaction mechanism using the UMR executor. This episode exposes only "
+                      "umr_macro, umr_show, umr_route and finish. Do not call umr_step or umr_undo. "
+                      "Call finish when the full mechanism is complete and the recorded product is present. "
+                      f"Budget: {budget} primitive operations.")
+        else:
+            prompt = ("Reconstruct the reaction mechanism using the UMR executor. Use umr_step for a single "
+                      "elementary step. Inspect a state with umr_show or the route with umr_route. "
+                      "umr_undo reverts one primitive step. Call finish when the full mechanism is complete "
+                      f"and the recorded product is present. Budget: {budget} primitive operations.")
         if self.mode == "primitive":
             return prompt
         if self.mode == "recursive":
@@ -121,8 +128,10 @@ class Actions:
             return prompt + " Use umr_batch to provide two consecutive step objects in steps."
         menu = "\n".join(f"{k}: {json.dumps(e if 'body' in e else e['steps'],separators=(',',':'))}"
                          for k,e in self.library.items())
+        fallback = " Do not call umr_step; use umr_macro for every mechanism step." if self.macro_only \
+            else " Fall back to umr_step if needed."
         return prompt + (" Use umr_macro with id and an ordered atoms array. $1 is its first atom, $2 the "
-                         "second, and so on. Fall back to umr_step if needed.\n" + menu)
+                         f"second, and so on.{fallback}\n" + menu)
 
 
 def task_text(instruction, task_id, budget):
