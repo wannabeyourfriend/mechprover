@@ -4,9 +4,17 @@
 # The directories themselves too: the E2B template builder skips a COPY source whose own path is excluded.
 !src/mechprover
 !src/mechprover/**
-!.refs/UMR-Language/umr.py
-!.refs/UMR-Language/src
-!.refs/UMR-Language/src/**
-!.refs/UMR-Language/LICENSE
-!.refs/UMR-Language/NOTICE.md
+!vendor/UMR-Language
+!vendor/UMR-Language/umr.py
+!vendor/UMR-Language/src/**
+!vendor/UMR-Language/LICENSE
+!vendor/UMR-Language/LICENSES/**
+!vendor/UMR-Language/NOTICE.md
+!vendor/UMR-Language/CITATION.cff
+!vendor/UMR-Language/VENDORED.md
+!adapters/umr-gym/src/umr_gym
+!adapters/umr-gym/src/umr_gym/__init__.py
+!adapters/umr-gym/src/umr_gym/actions.py
+!adapters/umr-gym/src/umr_gym/harness.py
 **/__pycache__
+**/*.pyc

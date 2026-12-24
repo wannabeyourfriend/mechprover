@@ -5,6 +5,7 @@ import sys
 from pathlib import Path
 
 from mechprover.env.executor import Geometry, Session, Step, contains, product_species, render, species
+from mechprover.env.verifier import MAX_STEPS
 
 TASK_FILE = "task.json"
 ROUTE_FILE = "route.json"
@@ -125,6 +126,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands.add_parser("show", help="Print the current Lewis structure.")
     commands.add_parser("undo", help="Revert the last accepted step.")
     commands.add_parser("route", help="List the accepted steps as umr step commands.")
+    pair = commands.add_parser("pair", help="Validate two primitive steps in order and commit both together.")
+    pair.add_argument("commands", help="JSON array of two step argument lists.")
+    sequence = commands.add_parser("sequence", help="Commit all expanded steps of one recursive macro atomically.")
+    sequence.add_argument("commands", help=f"JSON array of 3 to {MAX_STEPS} step argument lists.")
     step = commands.add_parser("step", help="Apply one elementary step.")
     step.add_argument("moves", nargs="?", help="Electron moves, e.g. 'PAIR(2,6); SPLIT(6,7->7)'.")
     step.add_argument("--type", default="POLAR", help="Event type (default POLAR).")
@@ -186,6 +191,27 @@ def main(argv: list[str] | None = None) -> int:
             return 1
         save_route(route_path, session.steps)
         print(f"Reverted the last step.\n{describe(session, product)}")
+        return 0
+    if args.command in ("pair", "sequence"):
+        before = len(session.steps)
+        try:
+            commands = json.loads(args.commands)
+            lower, upper = (2, 2) if args.command == "pair" else (3, MAX_STEPS)
+            if not isinstance(commands, list) or not lower <= len(commands) <= upper or any(
+                not isinstance(cmd, list) or not all(isinstance(s, str) for s in cmd) for cmd in commands
+            ):
+                raise ValueError("Expected two step argument lists" if args.command == "pair"
+                                 else f"Expected 3 to {MAX_STEPS} step argument lists")
+            for i, cmd in enumerate(commands, 1):
+                accepted, reason = session.try_step(parse_step(cmd))
+                if not accepted:
+                    raise ValueError(f"Step {i}/{len(commands)}: {reason}")
+        except ValueError as exc:
+            print(f"REJECTED: {exc}\nState unchanged ({before} accepted step(s)).")
+            return 1
+        # 全部通过后才写回，保留每个中间态供评分器重放。
+        save_route(route_path, session.steps)
+        print(f"ACCEPTED as step {len(session.steps)}.\n{describe(session, product)}")
         return 0
     try:
         step = step_from_args(args)

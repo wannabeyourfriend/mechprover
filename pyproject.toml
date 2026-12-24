@@ -34,8 +34,26 @@ dev = ["pytest>=8"]
 requires = ["hatchling"]
 build-backend = "hatchling.build"
 
+[tool.hatch.build]
+dev-mode-dirs = ["src", "vendor/UMR-Language", "vendor/UMR-Language/src", "adapters/umr-gym/src"]
+
 [tool.hatch.build.targets.wheel]
-packages = ["src/mechprover"]
+only-include = [
+    "src/mechprover",
+    "vendor/UMR-Language/src/mechanism_workbench",
+    "adapters/umr-gym/src/umr_gym/__init__.py",
+    "adapters/umr-gym/src/umr_gym/actions.py",
+    "adapters/umr-gym/src/umr_gym/harness.py",
+]
+sources = ["src", "vendor/UMR-Language/src", "adapters/umr-gym/src"]
+
+[tool.hatch.build.targets.wheel.force-include]
+"vendor/UMR-Language/umr.py" = "umr.py"
+"vendor/UMR-Language/LICENSE" = "mechanism_workbench/LICENSE"
+"vendor/UMR-Language/LICENSES" = "mechanism_workbench/LICENSES"
+"vendor/UMR-Language/NOTICE.md" = "mechanism_workbench/NOTICE.md"
+"vendor/UMR-Language/CITATION.cff" = "mechanism_workbench/CITATION.cff"
+"vendor/UMR-Language/VENDORED.md" = "mechanism_workbench/VENDORED.md"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

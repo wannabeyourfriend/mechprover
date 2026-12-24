@@ -1,13 +1,8 @@
-# Full-parameter SFT of the student on accepted teacher rollouts (TRL, FSDP on the A800's 4 GPUs).
-# Each record is rendered with the student's own chat template; the loss covers every assistant turn (reasoning,
-# text and tool calls through <|im_end|>) and nothing the harness wrote. Rollouts longer than --max-length are
-# dropped rather than cut, since a cut rollout would end before the mechanism is complete.
-#   torchrun --nproc_per_node 4 -m mechprover.train.sft --data <sft>.jsonl.gz --model <base> --out <dir> --run-name <name>
+# 默认使用 FSDP 全参数训练。单卡 LoRA 通过 scripts/ops/action_sft.py 启动。
 import argparse
 import gzip
 import json
 import os
-import re
 import shutil
 from pathlib import Path
 
@@ -18,22 +13,7 @@ from safetensors.torch import save_file
 from transformers import AutoModelForImageTextToText, AutoTokenizer
 from trl import SFTConfig, SFTTrainer
 
-ASSISTANT = re.compile(r"<\|im_start\|>assistant\n")
-END = "<|im_end|>"
-
-
-def tokenize(record: dict, tokenizer) -> dict:
-    text = tokenizer.apply_chat_template(record["messages"], tools=record["tools"], tokenize=False)
-    spans = [(m.end(), text.index(END, m.end()) + len(END)) for m in ASSISTANT.finditer(text)]
-    encoded = tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)
-    mask, span = [], 0
-    for start, _ in encoded["offset_mapping"]:
-        while span < len(spans) and start >= spans[span][1]:
-            span += 1
-        mask.append(int(span < len(spans) and start >= spans[span][0]))
-    # TRL uses a pre-tokenized `labels` column as is; -100 leaves a token out of the loss.
-    labels = [t if m else -100 for t, m in zip(encoded["input_ids"], mask)]
-    return {"input_ids": encoded["input_ids"], "labels": labels, "task_id": record["task_id"]}
+from mechprover.train.supervision import tokenize
 
 
 def load(path: Path, tokenizer, max_length: int, limit: int | None) -> tuple[Dataset, dict]:
@@ -41,8 +21,8 @@ def load(path: Path, tokenizer, max_length: int, limit: int | None) -> tuple[Dat
         rows = [tokenize(json.loads(line), tokenizer) for _, line in zip(range(limit or 10**9), f)]
     kept = [r for r in rows if len(r["input_ids"]) <= max_length]
     stats = {"records": len(rows), "kept": len(kept), "dropped_over_max_length": len(rows) - len(kept),
-             "tokens": sum(len(r["input_ids"]) for r in kept),
-             "assistant_tokens": sum(sum(t != -100 for t in r["labels"]) for r in kept)}
+             "context_tokens": sum(len(r["input_ids"]) for r in kept),
+             "loss_tokens": sum(sum(t != -100 for t in r["labels"]) for r in kept)}
     return Dataset.from_list(kept).remove_columns("task_id"), stats
 
 
@@ -73,10 +53,18 @@ def main() -> None:
     parser.add_argument("--out", type=Path, required=True, help="Trainer output: fp32 weights (put it on /dev/shm)")
     parser.add_argument("--export", type=Path, required=True, help="bf16 checkpoint for serving and the next stage")
     parser.add_argument("--run-name", required=True)
+    parser.add_argument("--lora-rank", type=int, default=0, help="Single-GPU language decoder LoRA, 0 for full FSDP")
+    parser.add_argument("--save-steps", type=int, default=0)
+    parser.add_argument("--resume-from", type=Path)
+    parser.add_argument("--offline-log", action="store_true", help="Use trainer logs only")
+    parser.add_argument("--use-liger-kernel", action="store_true", help="Enable optional Liger kernels")
+    parser.add_argument("--gradient-checkpointing", action="store_true", help="Enable activation recomputation")
+    parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--max-length", type=int, default=32768)
     parser.add_argument("--epochs", type=float, default=2)
     parser.add_argument("--lr", type=float, default=1e-5)
     parser.add_argument("--batch-size", type=int, default=32, help="Sequences per optimizer step, over all GPUs")
+    parser.add_argument("--per-device-batch-size", type=int, default=1)
     parser.add_argument("--limit", type=int, help="Use only the first N records (smoke tests)")
     parser.add_argument("--max-steps", type=int, default=-1, help="Stop after N optimizer steps (smoke tests)")
     args = parser.parse_args()
@@ -84,20 +72,48 @@ def main() -> None:
     tokenizer = AutoTokenizer.from_pretrained(args.model)
     dataset, stats = load(args.data, tokenizer, args.max_length, args.limit)
     world = int(os.environ.get("WORLD_SIZE", 1))
+    divisor = world * args.per_device_batch_size
+    if args.batch_size < divisor or args.batch_size % divisor:
+        raise ValueError("Batch size must be divisible by WORLD_SIZE * per-device batch size")
+    if args.lora_rank and stats["dropped_over_max_length"]:
+        raise ValueError(f"Refusing mismatched LoRA training sets: {stats}")
+    if args.lora_rank and world != 1:
+        raise ValueError("Use a single GPU for LoRA")
+    parallel = {} if args.lora_rank else {
+        "fsdp": "full_shard auto_wrap", "fsdp_config":{"transformer_layer_cls_to_wrap":["Qwen3_5DecoderLayer"]}}
     config = SFTConfig(
         # On the A800 W&B is unreachable: run with WANDB_MODE=offline and `wandb sync` the run directory elsewhere.
-        output_dir=str(args.out), run_name=args.run_name, report_to="wandb",
+        output_dir=str(args.out), run_name=args.run_name, report_to="none" if args.offline_log else "wandb",
         num_train_epochs=args.epochs, max_steps=args.max_steps, learning_rate=args.lr, lr_scheduler_type="cosine", warmup_steps=0.05,
-        per_device_train_batch_size=1, gradient_accumulation_steps=args.batch_size // world,
-        bf16=True, gradient_checkpointing=True, max_length=args.max_length,
-        use_liger_kernel=True, logging_steps=1, save_strategy="no", seed=0,
-        fsdp="full_shard auto_wrap", fsdp_config={"transformer_layer_cls_to_wrap": ["Qwen3_5DecoderLayer"]},
+        per_device_train_batch_size=args.per_device_batch_size,
+        gradient_accumulation_steps=args.batch_size // divisor,
+        bf16=True, gradient_checkpointing=args.gradient_checkpointing, max_length=args.max_length,
+        use_liger_kernel=args.use_liger_kernel, logging_steps=1, save_strategy="steps" if args.save_steps else "no",
+        save_steps=args.save_steps or 500, save_total_limit=2 if args.lora_rank else None, seed=args.seed, **parallel,
     )
     model = AutoModelForImageTextToText.from_pretrained(args.model, dtype=torch.bfloat16)
+    if args.lora_rank:
+        from peft import LoraConfig, get_peft_model
+        from transformers import set_seed
+        set_seed(args.seed)
+        # 排除视觉编码器和输出层，只适配语言解码层中的线性模块。
+        targets=[name for name,layer in model.named_modules()
+                 if isinstance(layer,torch.nn.Linear) and ".language_model.layers." in name]
+        if not targets:
+            raise ValueError("No decoder linear layers found")
+        model=get_peft_model(model,LoraConfig(r=args.lora_rank, lora_alpha=2*args.lora_rank,
+                                            target_modules=targets,task_type="CAUSAL_LM"))
+        model.enable_input_require_grads()
+        model.print_trainable_parameters()
     trainer = SFTTrainer(model=model, args=config, train_dataset=dataset, processing_class=tokenizer)
     if trainer.is_world_process_zero():
         print(json.dumps({"data": stats, "world_size": world}), flush=True)
-    trainer.train()
+    trainer.train(resume_from_checkpoint=str(args.resume_from) if args.resume_from else None)
+    if args.lora_rank:
+        trainer.save_model(str(args.export))
+        trainer.save_state()
+        (args.export/"sft_data_stats.json").write_text(json.dumps(stats,indent=2)+"\n")
+        return
     trainer.save_model(str(args.out))
     if trainer.is_world_process_zero():
         # FSDP saves the fp32 master weights; the next stage and vLLM take bf16, at half the disk.

@@ -6,6 +6,8 @@ from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
+from umr_gym.actions import Actions, COMPOSITE
+
 # Standard library only: the Harbor agent, the local runner and the RL environment all import this module.
 
 BUDGET = 128  # umr calls per episode; served with the model's native 262,144-token context
@@ -199,10 +201,30 @@ def step_arguments(argv: list[str]) -> dict:
     return {k: v for k, v in parsed.items() if v not in (None, False, [])}
 
 
-def command_argv(name: str, arguments: dict) -> list[str]:
+def action_tools(actions: Actions) -> list[dict]:
+    if actions.mode == "primitive":
+        return UMR_TOOLS
+    if actions.mode == "batch":
+        extra = function("umr_batch", "Execute two consecutive steps atomically.", {
+            "type":"object", "properties":{"steps":{"type":"array", "items":step_schema(), "minItems":2, "maxItems":2}},
+            "required":["steps"], "additionalProperties":False})
+    else:
+        extra = function("umr_macro", "Apply one listed skill to ordered atom IDs.", {
+            "type":"object", "properties":{"id":{"type":"string","enum":list(actions.library)},
+                "atoms":{"type":"array","items":{"type":"integer","minimum":1},"uniqueItems":True}},
+            "required":["id","atoms"], "additionalProperties":False})
+    return [*UMR_TOOLS, extra]
+
+
+def command_argv(name: str, arguments: dict, actions: Actions | None = None) -> list[str]:
     """A umr_* tool call -> the full `umr` argument list."""
     if name == "umr_step":
         return ["step", *step_argv(arguments)]
+    if name in COMPOSITE:
+        if not actions:
+            raise ValueError("Paired actions disabled")
+        steps = actions.expand(name, arguments)
+        return ["pair" if len(steps) == 2 else "sequence", json.dumps([step_argv(s) for s in steps])]
     if arguments:
         raise ValueError(f"{name} takes no arguments")
     return [name.removeprefix("umr_")]
@@ -267,6 +289,8 @@ class Episode:
     forced_closes: Counter = field(default_factory=Counter)  # turns where thinking was force-closed by cause
     discarded: list[Completion] = field(default_factory=list)
     tool_retries: int = 0
+    actions: Actions | None = None
+    decisions: int = 0
 
     def usage(self) -> dict[str, float]:
         keys = ("prompt_tokens", "completion_tokens", "cached_tokens", "cost_usd")
@@ -300,7 +324,7 @@ def route_argv(arguments: dict) -> list[list[str]]:
     return [step_argv(s) for s in steps]
 
 
-def checked(call: ToolCall, names: set[str]) -> dict:
+def checked(call: ToolCall, names: set[str], actions: Actions | None = None) -> dict:
     """Arguments of a call the backend can run; ValueError (or JSONDecodeError) otherwise."""
     arguments = parse_arguments(call)
     if call.name not in names:
@@ -308,21 +332,21 @@ def checked(call: ToolCall, names: set[str]) -> dict:
     if call.name == "submit_route":
         route_argv(arguments)
     elif call.name != "finish":
-        command_argv(call.name, arguments)
+        command_argv(call.name, arguments, actions)
     return arguments
 
 
 def step_key(call: ToolCall, arguments: dict) -> str | None:
-    return json.dumps(arguments, sort_keys=True) if call.name == "umr_step" else None
+    return json.dumps([call.name, arguments], sort_keys=True) if call.name in COMPOSITE | {"umr_step"} else None
 
 
-def unusable(completion: Completion, names: set[str], refused: set[str]) -> str | None:
+def unusable(completion: Completion, names: set[str], refused: set[str], actions: Actions | None = None) -> str | None:
     """Why the harness would rather re-sample this response, or None."""
     if not completion.tool_calls:
         return "truncated" if completion.finish_reason == "length" else "no_tool_call"
     for call in completion.tool_calls:
         try:
-            arguments = checked(call, names)
+            arguments = checked(call, names, actions)
         except (ValueError, json.JSONDecodeError):
             return "invalid_call"
         if step_key(call, arguments) in refused:
@@ -388,16 +412,22 @@ async def request_final_answer(episode: Episode, complete: Complete, submit: Sub
 async def run_episode(instruction: str, complete: Complete, *, mode: Literal["umr", "direct"],
                       execute: Execute | None = None, submit: Submit | None = None, budget: int = BUDGET,
                       max_rollbacks: int = MAX_ROLLBACKS, final_answer: bool = True,
-                      max_turns: int | None = None) -> Episode:
+                      max_turns: int | None = None, actions: Actions | None = None) -> Episode:
     """One episode of the UMR or direct harness; the backend decides where `umr` runs.
 
     max_rollbacks=0 and final_answer=False give the harness of the teacher rollouts before 2026-12-07."""
     tools = UMR_TOOLS if mode == "umr" else DIRECT_TOOLS
+    if actions:
+        if mode != "umr":
+            raise ValueError("Action abstractions require umr-tools")
+        tools = action_tools(actions)
+        final_answer = False
     names = {t["function"]["name"] for t in tools}
     if mode == "direct":
         instruction = direct_instruction(instruction)
-    episode = Episode(mode, [{"role": "system", "content": SYSTEM_PROMPTS[mode].format(budget=budget)},
-                             {"role": "user", "content": instruction}])
+    system = actions.system(budget) if actions else SYSTEM_PROMPTS[mode].format(budget=budget)
+    episode = Episode(mode, [{"role": "system", "content": system},
+                             {"role": "user", "content": instruction}], actions=actions)
     max_turns = max_turns or (budget + MAX_FORMAT_ERRORS if mode == "umr" else MAX_FORMAT_ERRORS)
     format_errors = rollbacks = 0
     refused: set[str] = set()  # umr_step calls rejected since the state last changed
@@ -413,7 +443,7 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
             break
         if completion.forced_close:
             episode.forced_closes[completion.forced_close] += 1
-        problem = unusable(completion, names, refused)
+        problem = unusable(completion, names, refused, actions)
         # Do not burn expensive rollbacks on a turn that already hit the token limit (especially after force-close).
         if problem and problem != "truncated" and rollbacks < max_rollbacks:
             rollbacks += 1
@@ -443,8 +473,21 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
         format_errors = 0
         for call in completion.tool_calls:
             arguments, text = None, None
+            if actions and (stop or episode.n_calls >= budget):
+                text = "Not run: the episode already ended."
+                turn.calls.append((call, arguments, text))
+                episode.messages.append({"role":"tool", "tool_call_id":call.id, "content":text})
+                continue
+            cost = 2 if call.name in COMPOSITE else 1
+            if actions and call.name != "finish":
+                episode.decisions += 1
             try:
-                arguments = checked(call, names)
+                # 已知宏即使绑定错误，也按完整展开步数计费。
+                if actions and actions.mode == "recursive" and call.name == "umr_macro":
+                    key = parse_arguments(call).get("id")
+                    if isinstance(key, str) and key in actions.library:
+                        cost = actions.width(key)
+                arguments = checked(call, names, actions)
                 if call.name == "finish":
                     stop, text = "finish", "Episode finished."
                 elif call.name == "submit_route":
@@ -452,16 +495,20 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
                 elif stop or episode.n_calls >= budget:
                     text = ("Not run: the episode already ended." if stop
                             else f"Not run: the budget of {budget} umr calls is used up.")
+                elif episode.n_calls + cost > budget:
+                    episode.n_calls = budget
+                    kind = "paired" if cost == 2 else "recursive"
+                    text = f"Not run: {kind} action exceeds remaining primitive budget."
                 else:
-                    episode.n_calls += 1
-                    text = await run_tool(execute, command_argv(call.name, arguments), episode)
+                    text = await run_tool(execute, command_argv(call.name, arguments, actions), episode)
+                    episode.n_calls += cost
                     if text.startswith(("ACCEPTED", "Reverted")):
                         refused.clear()
                     elif text.startswith("REJECTED") and (key := step_key(call, arguments)):
                         refused.add(key)
             except (ValueError, json.JSONDecodeError) as exc:
                 if mode == "umr" and call.name.startswith("umr_"):
-                    episode.n_calls += 1  # malformed calls count against the budget, so they cannot loop forever
+                    episode.n_calls = min(budget, episode.n_calls + cost)
                 text = f"Invalid call to {call.name}: {exc}"
             turn.calls.append((call, arguments, text))
             episode.messages.append({"role": "tool", "tool_call_id": call.id, "content": text})

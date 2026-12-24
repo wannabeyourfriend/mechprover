@@ -12,6 +12,7 @@ from pathlib import Path
 from dotenv import load_dotenv
 
 from umr_gym.adapter import REPO
+from umr_gym.actions import Actions, task_text
 from umr_gym.agent import REQUEST_TIMEOUT, litellm_completer, trajectory, write_trajectory
 from umr_gym.harness import (BUDGET, MAX_ROLLBACKS, ToolUnavailable, command_argv, observation, run_episode,
                              step_argv)
@@ -76,7 +77,7 @@ def tasks_in(path: Path, task_ids: list[str] | None, limit: int | None) -> list[
 
 
 async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, complete, budget: int,
-                    timeout: int, max_rollbacks: int, final_answer: bool) -> dict:
+                    timeout: int, max_rollbacks: int, final_answer: bool, actions: Actions | None = None) -> dict:
     if (trial_dir / "result.json").exists():
         result = json.loads((trial_dir / "result.json").read_text())
         if not result["exception"]:
@@ -88,7 +89,10 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
     backend = LocalBackend(app, timeout)
     started, episode, exception = time.time(), None, None
     try:
-        episode = await run_episode((task_dir / "instruction.md").read_text(), complete, mode=MODES[agent],
+        instruction = (task_dir / "instruction.md").read_text()
+        if actions:
+            instruction = task_text(instruction, "Reaction", budget)
+        episode = await run_episode(instruction, complete, mode=MODES[agent], actions=actions,
                                     execute=backend.execute, submit=backend.submit, budget=budget,
                                     max_rollbacks=max_rollbacks, final_answer=final_answer)
         write_trajectory(trial_dir / "agent" / "trajectory.json",
@@ -104,6 +108,8 @@ async def run_trial(task_dir: Path, trial_dir: Path, agent: str, model: str, com
     result = {"task_name": task_dir.name, "trial_name": trial_dir.name, "agent": agent, "model": model,
               "rewards": rewards, "exception": exception, "verifier_error": verifier_error,
               "seconds": round(time.time() - started, 1),
+              "action_space": actions.mode if actions else None,
+              "decisions": episode.decisions if episode and actions else None,
               "stop_reason": episode.stop_reason if episode else None,
               "n_calls": episode.n_calls if episode else None, "n_turns": len(episode.turns) if episode else None,
               "final_answer": episode.final_answer if episode else None,
@@ -119,6 +125,11 @@ async def run_job(args) -> None:
     job = args.jobs_dir / args.job_name
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()
               if k not in {"func", "resume", "allow_resume_override"}}
+    actions = Actions.load(args.action_space, args.library, args.skill_count)
+    if actions:
+        if args.agent != "umr-tools":
+            raise ValueError("--action-space requires umr-tools")
+        config.update(library_sha256=actions.digest(), final_answer=False)
     if MODES[args.agent] == "direct":
         config["direct_prompt_version"] = 2
     if job.exists():
@@ -134,7 +145,7 @@ async def run_job(args) -> None:
         # with (LEGACY), or as None for options that only name inputs.
         changed = sorted(k for k in (set(saved) | set(config)) - free
                          if saved.get(k, LEGACY.get(k)) != config.get(k))
-        if changed and not args.allow_resume_override:
+        if changed and (not args.allow_resume_override or actions or saved.get("action_space")):
             raise SystemExit(f"--resume needs the same arguments as the original run of {job}; differs: {changed}")
     else:
         job.mkdir(parents=True)
@@ -152,7 +163,7 @@ async def run_job(args) -> None:
     async def one(task_dir: Path, attempt: int) -> dict:
         async with gate:
             return await run_trial(task_dir, job / f"{task_dir.name}__{attempt}", args.agent, args.model, complete,
-                                   args.budget, args.command_timeout, args.max_rollbacks, args.final_answer)
+                                   args.budget, args.command_timeout, args.max_rollbacks, args.final_answer, actions)
 
     results = await asyncio.gather(*(one(t, i) for t in tasks for i in range(args.n_attempts)))
     # Infrastructure failures (endpoint errors) are rerun, not scored as model failures.
@@ -179,6 +190,7 @@ async def replay_trial(trial_dir: Path, timeout: int) -> dict:
     harbor = json.loads((trial_dir / "result.json").read_text())
     task_dir = Path(config["task"]["path"])
     traj = json.loads((trial_dir / "agent" / "trajectory.json").read_text())
+    actions = Actions(**traj["extra"]["actions"]) if (traj.get("extra") or {}).get("actions") else None
     compared, mismatches = 0, []
     with tempfile.TemporaryDirectory() as tmp:
         app = Path(tmp) / "app"
@@ -194,7 +206,7 @@ async def replay_trial(trial_dir: Path, timeout: int) -> dict:
                 if call["function_name"] == "submit_route":
                     local = await backend.submit([step_argv(s) for s in args["steps"]])
                 else:
-                    local = await backend.execute(command_argv(call["function_name"], args))
+                    local = await backend.execute(command_argv(call["function_name"], args, actions))
                 compared += 1
                 if local != recorded:
                     mismatches.append({"step_id": step["step_id"], "call": call["function_name"],
@@ -259,6 +271,9 @@ def main() -> None:
     run = commands.add_parser("run", help="Run an agent on Harbor task directories with the local backend.")
     run.add_argument("-p", "--path", type=Path, required=True, help="Directory of Harbor tasks.")
     run.add_argument("-a", "--agent", choices=sorted(MODES), default="umr-tools")
+    run.add_argument("--action-space", choices=["primitive", "batch", "skill", "recursive"])
+    run.add_argument("--library", type=Path)
+    run.add_argument("--skill-count", type=int)
     run.add_argument("-m", "--model", required=True, help="LiteLLM model name, e.g. openai/deepseek-v4.1-flash.")
     run.add_argument("--base-url", help="OpenAI-compatible endpoint.")
     run.add_argument("--api-key-name", help="Environment variable that holds the API key.")
