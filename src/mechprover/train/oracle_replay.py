@@ -50,7 +50,7 @@ def verify_trajectory(record: dict, task: dict, library: dict) -> None:
                 raise ValueError(f"{key}: invalid final call or observation")
             break
 
-        # 宏动作内部的每一步都与原路线逐项核对，只在决策边界检查工具反馈。
+        # Every step inside a macro is compared with the original route; tool feedback is checked at decision boundaries.
         expanded = [args] if name == "umr_step" else actions.expand(name, args)
         for raw in expanded:
             n = len(session.steps)

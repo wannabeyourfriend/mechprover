@@ -1,6 +1,6 @@
 # UMR 1.0 in MechProver
 
-MechProver bundles the [UMR-Language source at commit 90c09c65](https://github.com/SrCO3/UMR-Language/tree/90c09c65b1d5f62028e62a572819aa0a0fb1e2b6), the revision pinned in `scripts/bootstrap/refs.tsv`. The source, examples, catalogue, documentation and attribution files are unchanged. The snapshot excludes the upstream `paper/` directory and repository ignore file.
+MechProver bundles the [UMR-Language source at commit 90c09c65](https://github.com/SrCO3/UMR-Language/tree/90c09c65b1d5f62028e62a572819aa0a0fb1e2b6). The source, examples, catalogue, documentation and attribution files are unchanged. The snapshot excludes the upstream `paper/` directory and repository ignore file.
 
 Sirui Shao, Haichuan Tan and UMR contributors. [UMR 1.0 named-reaction data and programs](https://github.com/SrCO3/UMR-Language/tree/v1.0.0/named-reactions). [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/). See `NOTICE.md` for the data credits and `LICENSE` for the MIT software license.
 

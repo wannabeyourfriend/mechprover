@@ -1,4 +1,4 @@
-# 默认使用 FSDP 全参数训练。单卡 LoRA 通过 scripts/ops/action_sft.py 启动。
+# Full-parameter FSDP training by default; --lora-rank switches to single-GPU LoRA.
 import argparse
 import gzip
 import json
@@ -96,7 +96,7 @@ def main() -> None:
         from peft import LoraConfig, get_peft_model
         from transformers import set_seed
         set_seed(args.seed)
-        # 排除视觉编码器和输出层，只适配语言解码层中的线性模块。
+        # Adapt only linear modules in the language decoder layers, not the vision encoder or the output layer.
         targets=[name for name,layer in model.named_modules()
                  if isinstance(layer,torch.nn.Linear) and ".language_model.layers." in name]
         if not targets:

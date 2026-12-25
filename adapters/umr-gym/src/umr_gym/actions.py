@@ -6,7 +6,7 @@ from pathlib import Path
 
 SLOT = re.compile(r"\$(\d+)")
 COMPOSITE = {"umr_macro", "umr_batch"}
-MAX_MACRO_STEPS = 64  # 与评分器的单条路线步数上限一致。
+MAX_MACRO_STEPS = 64  # Same per-route step limit as the verifier.
 
 
 def bind_slots(steps, values):
@@ -44,7 +44,7 @@ class Actions:
         return hashlib.sha256(json.dumps(self.library, sort_keys=True).encode()).hexdigest()
 
     def _steps(self, key, path=()):
-        # 只检测祖先链上的循环，同一子技能可在不同分支重复使用。
+        # Only cycles along the ancestor chain are errors; separate branches may reuse the same child skill.
         if not isinstance(key, str) or key not in self.library:
             raise ValueError(f"Unknown skill {key}")
         if key in path or len(path) >= MAX_MACRO_STEPS // 2:
@@ -100,7 +100,7 @@ class Actions:
             if (not isinstance(atoms, list) or len(atoms) != entry["arity"]
                     or not all(type(n) is int and n > 0 for n in atoms) or len(set(atoms)) != len(atoms)):
                 raise ValueError(f"{key} requires {entry['arity']} distinct positive atom IDs")
-            # 只替换已冻结模板的原子参数，数值不能引入其他指令。
+            # Only atom slots of the frozen template are filled, so the values cannot introduce other commands.
             return bind_slots(steps, atoms)
         raise ValueError(f"Unavailable action {name}")
 

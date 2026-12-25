@@ -35,7 +35,7 @@ def action_prefix(fn):
 
 
 def teacher_messages(task, state, fn, step, offset, width, changes):
-    # 教师额外看到本步键级变化，学生只能在调用之后看到执行器观测。
+    # The teacher also sees this step's bond-order changes; the student sees the executor observation only after the call.
     transitions = {(0, 1): "form a new single bond", (1, 2): "strengthen the existing bond to a double bond",
                    (2, 1): "weaken the double bond to a single bond", (1, 0): "break the single bond"}
     descriptions = {bond: transitions.get(tuple(pair), f"change bond order from {pair[0]} to {pair[1]}")
@@ -54,12 +54,12 @@ def teacher_messages(task, state, fn, step, offset, width, changes):
 def request_body(messages, backend, model, max_tokens):
     common = {"model": model, "max_tokens": max_tokens, "temperature": 0.2}
     if backend == "openrouter":
-        # 托管接口使用公开的助手续写，不请求服务商的私有思考字段。
+        # The hosted API uses a visible assistant continuation and does not request the provider's private reasoning.
         return {**common, "messages": messages, "reasoning": {"effort": "none"},
                 "provider": {"data_collection": "deny", "max_price": {"prompt": 0.2, "completion": 1.2}}}
     if backend != "vllm":
         raise ValueError(f"Unknown backend {backend}")
-    # Qwen4 纯文本模板，固定到 c93e56b8 的 tokenizer-compat/chat_template.jinja。
+    # Qwen4 text-only template, pinned to tokenizer-compat/chat_template.jinja at c93e56b8.
     prompt = "<|im_start|>system\nReasoning effort is set to high.<|im_end|>\n"
     for msg in messages[:-1]:
         prompt += f"<|im_start|>{msg['role']}\n{msg['content']}<|im_end|>\n"
@@ -122,7 +122,7 @@ class Teacher:
         body = compact(payload).encode()
         signature = hashlib.sha256(self.url.encode() + b"\0" + body).hexdigest()
         if allow_revision and signature in self.revisions:
-            # 复核意见只修改教师的解释要求，不修改原子绑定和动作。
+            # Review guidance changes only the teacher's explanation prompt, never the atom bindings or the action.
             correction = check_note(self.revisions[signature])
             first = {**messages[0], "content": SYSTEM + "\nReview guidance: " + correction}
             updated = self._generate([first, *messages[1:]], allow_revision=False)

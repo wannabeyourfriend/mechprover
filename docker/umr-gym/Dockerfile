@@ -1,5 +1,6 @@
 # Shared UMR-Gym base image: Python, RDKit, the pinned UMR executor and the umr tool.
-# Build context is the repository root: bash scripts/ops/build_image.sh (Docker),
+# Build context is the repository root:
+#   docker build -f docker/umr-gym/Dockerfile -t umr-gym-base:<version> .
 # or python -m umr_gym.e2b build-template in adapters/umr-gym (E2B template of the same name).
 FROM python:3.12-slim
 

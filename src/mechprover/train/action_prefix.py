@@ -131,7 +131,7 @@ def explain(task, primitive, record, library, teacher, notes):
                           "model": None, "provider": "UMR catalogue"}
             else:
                 result = teacher.generate(messages)
-                # 检查每条变化的两个端点都有明确的原子编号，语义仍需人工复核。
+                # Both endpoints of every change must be named with atom labels; the wording itself needs human review.
                 labels = set(re.findall(r"\b([A-Z][a-z]?)[:]?(\d+)\b", result["explanation"]))
                 mentioned = {symbol + number for symbol, number in labels}
                 missing = {atom for pair in changes[j] for atom in pair.split("-")} - mentioned
@@ -188,7 +188,7 @@ def preview(record, tokenizer):
 
 
 def supervision_counts(record, tokenizer):
-    # 使用训练器实际产生的标签验证所有助手轮次，工具反馈不能进入监督。
+    # Check every assistant turn against the trainer's own labels; tool feedback must not be supervised.
     encoded = tokenize(record, tokenizer)
     ids = [x for x in encoded["labels"] if x != -100]
     text = tokenizer.apply_chat_template(record["messages"], tools=record["tools"], tokenize=False)

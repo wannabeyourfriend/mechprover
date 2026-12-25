@@ -1,87 +1,159 @@
 # MechProver
 
-MechProver turns a verified chemical mechanism into a sequence of tool calls for supervised fine-tuning. The same route can be expressed as individual steps, explicit pairs, reusable two-step skills or compositions of those skills.
+MechProver trains a small open model to derive organic reaction mechanisms step by step inside the UMR executor, which checks every elementary step. The agent sees the reactants, conditions and recorded product, and finds the intermediates between them. This repo supports five stages:
 
-## Run a self-contained example
+- UMR language runtime (`umr`)
+- Data cleaning and UMR-Gym task generation
+- Agent evaluation with and without the executor
+- Verified SFT data with a fixed action prefix
+- LoRA SFT of Qwen3.5-4B
 
-Use Python 3.12. The checkout includes the UMR language runtime, resources, public examples and catalogue. Install the pinned Python dependencies once. The following demo then runs on CPU without credentials, a model download, a reference clone or private data.
+## Setup
 
-~~~sh
-uv sync --frozen --extra data
+Requirements:
+
+- Python 3.12
+- `uv`
+- Docker (Harbor runs only) and one A100 80GB (SFT only)
+- the private ABSynth-UMR archives and Hugging Face snapshots, for every stage after the public demo
+
+Install dependencies:
+
+```bash
+uv sync --frozen --extra data            # add --extra train for token counting and SFT
+cp .env.example .env                     # fill in keys
+```
+
+Set the variables a stage needs before running it:
+
+```bash
+export HF_TOKEN="your_hf_token"                  # private datasets and checkpoints
+export OPENROUTER_API_KEY="your_openrouter_key"  # teacher explanations via OpenRouter
+export QWEN4_BASE_URL="http://host:port/v1"      # teacher explanations via vLLM
+export QWEN4_MODEL="served-model-name"
+```
+
+Unpack the ABSynth-UMR archive into `.raw/absynth-cleaned-full-20261204`, or point `bundle_root` in `configs/data.yaml` at another location.
+
+## Run
+
+### 1. UMR language runtime
+
+Execute a native UMR program and replay the named-reaction catalogue. Both run on CPU without credentials:
+
+```bash
 .venv/bin/python -m umr vendor/UMR-Language/examples/paper-1.0/substitution.umr
+.venv/bin/python vendor/UMR-Language/named_reactions.py --check-all
+```
+
+Add `--receipt receipt.json` to save the full execution receipt. `--draw <dir>` renders the path and needs PySide6.
+
+### 2. Data cleaning
+
+```bash
+.venv/bin/python -m mechprover.data.clean --config configs/data.yaml
+```
+
+Pass `--limit 50` for a smoke run. Upload a split to a private dataset repo:
+
+```bash
+.venv/bin/python -m mechprover.data.publish --repo <namespace>/mechprover --part train
+```
+
+### 3. UMR-Gym tasks
+
+Build the shared image once, tagged with the version in `pyproject.toml`, then generate Harbor tasks from the cleaned task table:
+
+```bash
+docker build -f docker/umr-gym/Dockerfile -t umr-gym-base:0.1.2 .
+cd adapters/umr-gym && uv sync
+uv run python -m umr_gym.main --splits train --limit 50 --seed 0 --output-dir ../../datasets/umr-gym-pilot
+```
+
+Check that every reference solution reaches reward 1.0:
+
+```bash
+uv run python -m umr_gym.local oracle -p ../../datasets/umr-gym-pilot
+```
+
+### 4. Evaluation
+
+Serve a checkpoint with vLLM, then run an agent with the executor (`umr-tools`) or without it (`umr-direct`):
+
+```bash
+vllm serve <checkpoint> --served-model-name qwen3.5-4b-sft --port 8000 --language-model-only \
+  --reasoning-parser qwen3 --enable-auto-tool-choice --tool-call-parser qwen3_coder
+cd adapters/umr-gym
+uv run python -m umr_gym.local run -p ../../datasets/umr-gym-pilot -a umr-tools \
+  -m hosted_vllm/qwen3.5-4b-sft --base-url http://127.0.0.1:8000/v1 \
+  -k 1 -n 8 --job-name 20261224_umr-gym-pilot_umr-tools-qwen3.5-4b-sft_local_k1
+```
+
+Select the action representation with `--action-space primitive|batch|skill|recursive` and the matching `--library`. Harbor runs use the same tasks:
+
+```bash
+uv run harbor run -p ../../datasets/umr-gym-pilot -a oracle -k 5 -n 8 -e docker -o ../../jobs \
+  --job-name 20261224_umr-gym-pilot_oracle_docker_k5
+```
+
+### 5. SFT data
+
+The public demo converts the UMR catalogue into tool-call trajectories with the original event explanations. It needs no network:
+
+```bash
 .venv/bin/python -m mechprover.train.action_prefix --out outputs/public-demo
-.venv/bin/python -m pytest -q tests/test_action_prefix.py
-~~~
+```
 
-Open [the generated examples](outputs/public-demo/examples.md) after running the command. Each output directory is a new release. Pick a fresh directory on a second run. The default uses the original event explanations from the public UMR catalogue and marks the records as demonstrations.
+Generate explanations with a teacher instead, through OpenRouter or vLLM:
 
-The first case is a four-event Mannich mechanism, entry `toc-173`. Its first and last events both use the same two electron moves. In the first state nitrogen forms a bond to carbon. In the last state the same atoms already share a bond, so the move increases its order. The intermediate states determine which explanation fits.
-
-| Encoding | Model decisions before finish | Executor steps | States returned |
-| --- | ---: | ---: | --- |
-| Primitive | 4 | 4 | 1, 2, 3, 4 |
-| Public Skill-16 | 2 | 4 | 2, 4 |
-| Public Recursive | 1 | 4 | 4 |
-
-The public example library is mined from 238 strict JSON programs with distinct catalogue entries as support groups. It contains 16 pairs and five compositions. The private experiment uses its own 16 pairs and 16 compositions. IDs are local to each library. Always use the library shipped alongside the trajectories.
-
-## Synthesize explanations with Qwen4
-
-The OpenRouter run uses the environment variable OPENROUTER_API_KEY. The example below sends only the public Mannich problem. Token counting uses the pinned Qwen3.5-4B tokenizer, downloaded on first use. The output includes one trajectory for each of three representations.
-
-~~~sh
-uv sync --frozen --extra data --extra train
+```bash
 .venv/bin/python -m mechprover.train.action_prefix \
   --backend openrouter --task-id umr-toc-173 --arms primitive skill recursive \
   --max-requests 15 --count-tokens --out outputs/teacher-demo
-~~~
+```
 
-1. The oracle supplies the next tool name and arguments. The executor checks the expansion against the original steps, observations and final reference.
-2. Qwen4-35B-A3B receives a fixed assistant prefix containing that action. It writes a short explanation of one elementary step at a time. It sees the target, reaction conditions, pre-step state and the bond changes for that step. A four-step macro therefore gets four explanations. The code retains the validated action and joins its explanations in order.
-3. The student sees the system instructions, menu, task and past tool results. Its supervised assistant turn contains the action prefix and explanation in the reasoning_content field followed by the original structured tool call. The Qwen3.5 chat template renders this as a think block and a tool call. The final finish call has no generated explanation. The student must generate its own actions at evaluation.
-4. Every exported assistant turn, including finish and its terminator, contributes to loss. System, user, tool results and role headers are masked. The token check decodes the actual non-masked labels, compares them with the rendered assistant spans, and rejects inputs over 32,768 tokens.
+With the private snapshots in `.work/actions` and `.work/train`, synthesize a matched comparison:
 
-OpenRouter uses assistant-message prefill for a visible explanation with provider reasoning disabled. For a literal prefix inside the teacher's think block, use the vLLM completions endpoint with the text template from [Qwen4 at c93e56b8](https://huggingface.co/Qwen/Qwen4-35B-A3B/blob/c93e56b88723044caa5fb44d752795e41f7a0cc8/tokenizer-compat/chat_template.jinja). Set QWEN4_BASE_URL to an OpenAI-compatible base URL ending in /v1, QWEN4_MODEL to the served name, and QWEN4_API_KEY if required.
-
-~~~sh
-.venv/bin/python -m mechprover.train.action_prefix \
-  --backend vllm --task-id umr-toc-173 --out outputs/vllm-demo
-~~~
-
-The fixed prefix and final action are enforced by construction. Text generation uses regular sampling after the prefix. The verifier checks the mechanism, and the text filter checks format and atom coverage. Review the chemical interpretation separately. A valid route can still have an inaccurate explanation.
-
-## Training data and controls
-
-The private experiment uses the following Hugging Face dataset snapshots. Access requires project authorization. The public demo runs independently of these files.
-
-| Dataset | Revision | Inputs |
-| --- | --- | --- |
-| wannabeyourfriend-hf/mechprover | 87a0f7e7e06373fad200ac97b91ba0d38acc9ece | tasks.jsonl.gz |
-| wannabeyourfriend-hf/mechprover-actions | c77382342605dc2c6620452070ebc56e51cde56e | manifest.json, train_order.csv, library.json, primitive.jsonl.gz, skill.jsonl.gz |
-| wannabeyourfriend-hf/mechprover-traces | 566bf48932bd3340b0431f91f1761adffe4a3e33 | experiments/action-prefix/qwen4-demo-v1 |
-
-With these snapshots in the indicated folders, use a local teacher to synthesize a small matched comparison.
-
-~~~sh
+```bash
 .venv/bin/python -m mechprover.train.action_prefix \
   --data .work/actions --tasks .work/train/tasks.jsonl.gz \
   --backend vllm --limit 3 --max-requests 48 --count-tokens \
   --arms primitive batch matched_batch skill recursive \
   --shared-primitive --no-student-prefix --out outputs/matched-demo
-~~~
+```
 
-- Primitive exposes every step. Generic Batch groups consecutive steps from the left. Matched Batch takes the Skill boundaries and spells out the two steps. Skill falls back to individual steps when a pair is absent.
-- For a larger flat library, select --arms skill and --k 32 or --k 64. The private recursive arm starts with the frozen K16 menu. It mines sequences of adjacent macro calls with shared atoms in at least two training groups, ranks them by distinct groups and tasks, and reuses a previously defined prefix as the left child. The longest matching composition is used. All its steps commit together and consume their expanded primitive budget.
-- The default samples separately for each encoding. Use --shared-primitive for one common bank of explanations, joined at the chosen boundaries. Use --no-student-prefix to keep the action hint teacher-only. These controls separate the effect of the action representation from changes in wording and repeated action tokens.
-- Use --task-id repeatedly to select specific training tasks. Only train contributes to private mining. A limit selects examples after mining the full library, so it does not implement data scaling.
+### 6. SFT
 
-## Outputs and audit
+Install the training packages, then train one LoRA adapter per action representation on one A100 80GB:
 
-Each arm has a separate gzipped JSONL file for mechprover.train.sft. Each line contains the messages, tool definitions, task ID and synthesis metadata. Use only an arm file as SFT input. The traces file records each step's prefill, bond changes, explanation, provider, request digest, and reported usage. The manifest records file hashes, per-arm counts and supervision totals when requested. The preview displays the first example from each arm and includes the full rendered input when token counting is enabled.
+```bash
+uv pip install -r configs/action-sft-requirements.txt
+.venv/bin/python -m mechprover.train.sft \
+  --data <sft-data>/skill.jsonl.gz --model Qwen/Qwen3.5-4B \
+  --out .work/sft/skill/trainer --export .work/sft/skill/adapter --run-name skill-lora \
+  --lora-rank 32 --lr 1e-4 --batch-size 16 --epochs 2 --seed 42 --save-steps 100 --offline-log
+```
 
-Calls are cached by endpoint and request body under .work/prefix-cache. The request limit counts network attempts including retries. Reuse the cache to resume a run. The manifest distinguishes total cost of retained responses from new charges reported during this invocation. To revise a sentence, pass --revisions with a JSON object mapping its original request_sha256 to short review guidance. This changes the teacher instructions for that step and preserves the original action. Each replacement records its source digest. Keep all private examples, caches, weights and traces out of Git.
+Add `--limit 16 --max-steps 1` for a single-step smoke run. Resume an interrupted run with `--resume-from .work/sft/skill/trainer/checkpoint-<step>`. Without `--lora-rank`, the same module runs full-parameter FSDP training and needs a local checkpoint directory for `--model`.
 
-Run the interactive evaluator with the corresponding action space and library. The recursive mode uses the same umr_macro API and routes expansions longer than two steps through the atomic sequence command. The Harbor runner has its own environment under adapters/umr-gym.
+## Outputs
+
+- `outputs/clean/v1/`: `tasks.jsonl.gz`, `paths.parquet`, `states.parquet`, `log.jsonl` and a `README.md` with the counts and splits
+- `datasets/<name>/<task_id>/`: one Harbor task each, with the reference only under `tests/`
+- `jobs/<job-name>/`: `config.json`, and per trial `result.json`, `submission.json`, `agent/` and `verifier/reward.json`
+- `outputs/<demo>/`: one `<arm>.jsonl.gz` per action representation for `mechprover.train.sft`, plus `traces.jsonl.gz`, `library.json`, `recursive_library.json`, `manifest.json` and `examples.md`
+- the `--export` directory of `mechprover.train.sft`: the LoRA adapter or full checkpoint, with `sft_data_stats.json`
+
+## Notes
+
+- `umr` is the UMR 1.0 runtime, bundled as an upstream snapshot under `vendor/UMR-Language`; see [VENDORED.md](vendor/UMR-Language/VENDORED.md).
+- Only the `train` split feeds SFT. `dev` selects models, `train_extra` is held back, and `val_id` and `test_id` never train.
+- Action representations: Primitive exposes every step. Batch groups consecutive steps from the left. Matched Batch takes the Skill boundaries and spells out both steps. Skill falls back to single steps when a pair is absent. Recursive reuses compositions of Skill calls. Use the library shipped alongside each set of trajectories; its IDs are local to it.
+- `--shared-primitive` samples one bank of explanations for all arms. `--no-student-prefix` keeps the action hint teacher-only. Together they separate the effect of the action representation from changes in wording.
+- Teacher calls are cached by endpoint and request body under `.work/prefix-cache`. Rerun the same command to resume. `--max-requests` counts network attempts, retries included.
+- `umr_gym.local run --resume` continues an interrupted job and keeps finished trials. Harness options must match the original job unless `--allow-resume-override` is passed.
+- The verifier reward is 1 for a full solve. Otherwise it gives a quarter for reaching the product, and a quarter times the fraction of reference intermediates matched in order.
+- UMR-Gym tasks contain ABSynth-derived data. Keep tasks, caches, weights and traces in private repos and out of Git.
 
 ## Credits
 

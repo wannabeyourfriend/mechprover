@@ -21,7 +21,7 @@ def map_atoms(x, rename):
 
 
 def pattern(a, b):
-    # 只在解析后的原子位置引入参数，保留类型名、反应阶段和几何信息。
+    # Only parsed atom positions become slots; type names, reaction phases and geometry are kept.
     ids, spec = {}, []
     touched = [set(),set()]
     for i,step in enumerate((a,b)):
@@ -38,7 +38,7 @@ def pattern(a, b):
 
 
 def compile_pair(spec):
-    # 临时把槽位编号放到独立范围，复用项目的命令行序列化器。
+    # Slot numbers move to a separate range temporarily so the command-line serializer can be reused.
     nums = set()
     def marker(i):
         nums.add(i)
@@ -102,7 +102,7 @@ def transform(record,row,actions,keys,budget):
     messages=[{"role":"system","content":actions.system(budget)},
               {"role":"user","content":task_text(instruction,"Reaction",budget)}]
     for end,name,args in actions_for(row,actions,keys):
-        # 两步操作只暴露第二步完成后的真实观测。验证器始终重放两步。
+        # A paired action exposes only the real observation after its second step. The verifier replays both steps.
         obs=source[2*end+1]
         call={"id":obs["tool_call_id"],"type":"function","function":{"name":name,"arguments":args}}
         messages.extend([{"role":"assistant","content":"","tool_calls":[call]},obs])

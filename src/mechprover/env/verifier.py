@@ -6,7 +6,7 @@ from pathlib import Path
 from mechprover.env.executor import Session, Step, contains, product_species, skeleton_species, species
 from mechprover.eval.fukuyama_matching import checkpoints_matched
 
-# Fixed scale of the count variant: p90 of checks per train-side route, as T1 does (instruction.md 6.4).
+# Fixed scale of the count variant: p90 of checks per train-side route.
 S_FIXED = 8.0
 MAX_STEPS = 64
 

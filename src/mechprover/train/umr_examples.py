@@ -31,7 +31,7 @@ def _example(root: Path, entry: dict) -> tuple[dict, dict, list[str]]:
     start = start_document(document, task_id)
     steps = gold_steps(document)
     views = Session(start, steps).views()
-    # 目录没有单独标记主产物，目标取完整终态，保留副产物和旁观物种。
+    # The catalogue does not mark a main product, so the target is the full final state with byproducts and spectators.
     product = ".".join(species(views[-1], True))
     initial = render(views[0])
     source = {
@@ -74,7 +74,7 @@ def _example(root: Path, entry: dict) -> tuple[dict, dict, list[str]]:
 
 
 def _catalogue_libraries(root, entries):
-    # 公开示例仅从附带的严格 JSON 程序抽取，编号与私有训练库分开。
+    # Public examples are mined only from the bundled strict JSON programs; their IDs are separate from the private library.
     rows = []
     for entry in entries:
         for program in entry["programs"]:

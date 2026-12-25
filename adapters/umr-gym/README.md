@@ -33,13 +33,14 @@ the product, and the fraction of reference intermediates matched in order), toge
 ## Usage
 
 `harbor` below is the Harbor 0.28.0 pinned in this package (`uv sync`), not a global install. Job names
-follow `<yyyymmdd>_<dataset>_<agent>[-<model>]_<env>_k<attempts>[_<tag>]` (instruction.md, Section 9).
+follow `<yyyymmdd>_<dataset>_<agent>[-<model>]_<env>_k<attempts>[_<tag>]`.
 
 ```bash
-# from the repository root: build the shared image once (Docker backend)
-DEBIAN_MIRROR=https://mirrors.tuna.tsinghua.edu.cn bash scripts/ops/build_image.sh
+# from the repository root: build the shared image once (Docker backend), tagged with the pyproject.toml version;
+# add --build-arg DEBIAN_MIRROR=<url> where deb.debian.org is unreachable
+docker build -f docker/umr-gym/Dockerfile -t umr-gym-base:0.1.2 .
 
-# generate tasks from the P1 task table
+# generate tasks from the cleaned task table
 cd adapters/umr-gym && uv sync
 uv run python -m umr_gym.main --splits train --limit 50 --seed 0 --output-dir ../../datasets/umr-gym-pilot
 
@@ -136,7 +137,6 @@ the first refresh on either side. Log in separately on each machine.
 
 ## Notes
 
-- Parity experiments do not apply: UMR-Gym has no original harness to match. `parity_experiment.json` and
-  `adapter_metadata.json` are the unfilled scaffold files.
+- Parity experiments do not apply: UMR-Gym has no original harness to match.
 - `environment/` must not contain a Dockerfile. With one present, Harbor builds it, skips the upload of the
   loose files and, on E2B, builds one template per task.

@@ -9,7 +9,7 @@ def tokenize(record: dict, tokenizer) -> dict:
     spans = [(m.end(), text.index(END, m.end()) + len(END)) for m in ASSISTANT.finditer(text)]
     encoded = tokenizer(text, return_offsets_mapping=True, add_special_tokens=False)
     labels, span = [], 0
-    # 保留助手输出及结束符，屏蔽系统提示、用户输入和工具观测。
+    # Keep assistant output and its end token; mask the system prompt, user input and tool observations.
     for token, (start, _) in zip(encoded["input_ids"], encoded["offset_mapping"], strict=True):
         while span < len(spans) and start >= spans[span][1]:
             span += 1

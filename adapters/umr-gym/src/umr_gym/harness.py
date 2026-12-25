@@ -483,7 +483,7 @@ async def run_episode(instruction: str, complete: Complete, *, mode: Literal["um
             if actions and call.name != "finish":
                 episode.decisions += 1
             try:
-                # 已知宏即使绑定错误，也按完整展开步数计费。
+                # A known macro costs its full expanded length even when its atoms are bound incorrectly.
                 if actions and actions.mode == "recursive" and call.name == "umr_macro":
                     key = parse_arguments(call).get("id")
                     if isinstance(key, str) and key in actions.library:

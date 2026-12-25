@@ -18,7 +18,7 @@ def test_batch_atomic_and_verifiable(rows, task_dirs, tmp_path):
     steps = [step_arguments(s) for s in row["oracle"]]
     batch = Actions.load("batch")
     commands = command_argv("umr_batch",{"steps":steps[:2]},batch)
-    # 用一条真实动作重复消费同一电子对，第二步失败后原始状态必须不变。
+    # Repeating a real step consumes the same electron pair twice; the second step fails and the state must not change.
     bad = command_argv("umr_batch",{"steps":[steps[0],steps[0]]},batch)
     assert asyncio.run(backend.execute(bad)).startswith("REJECTED")
     assert json.loads((app/"route.json").read_text())["steps"] == []

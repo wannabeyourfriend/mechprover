@@ -2,7 +2,7 @@ from collections import defaultdict
 
 
 def _windows(calls, start):
-    # 连续宏与前面片段共享至少一个原子，第一次出现的顺序决定外层槽位。
+    # Each consecutive macro shares an atom with the preceding window; first occurrence sets the outer slot order.
     signature, slots = [], {}
     for end, name, args in calls[start:]:
         if name != "umr_macro":
@@ -57,7 +57,8 @@ def mine_compositions(streams, library, count):
                 supports[signature].add(group)
                 tasks[signature].add(task)
 
-    # 前缀支持度至少与完整片段相同，同分时优先短片段，保证定义仅调用已有条目。
+    # A prefix has at least the support of its full window, and ties favor shorter windows, so definitions only call
+    # existing entries.
     ranked = sorted((key for key in supports if len(supports[key]) >= 2),
                     key=lambda key: (-len(supports[key]), -len(tasks[key]), len(key), key))
     merged, names = dict(library), {}
@@ -89,7 +90,7 @@ def _signature(library, name, slots, parents=()):
 
 
 def compress(calls, library):
-    # 在原始双步调用上做最长匹配，保留末步位置，用来对齐执行器观测。
+    # Longest match over the original paired calls; the last step's position is kept to align executor observations.
     index = {_signature(library, name, tuple(range(1, spec["arity"] + 1))): name
              for name, spec in library.items() if "body" in spec}
     result, i = [], 0

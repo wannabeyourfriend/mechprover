@@ -209,7 +209,7 @@ def main(argv: list[str] | None = None) -> int:
         except ValueError as exc:
             print(f"REJECTED: {exc}\nState unchanged ({before} accepted step(s)).")
             return 1
-        # 全部通过后才写回，保留每个中间态供评分器重放。
+        # Written back only after every step passes; each intermediate step is kept for the verifier's replay.
         save_route(route_path, session.steps)
         print(f"ACCEPTED as step {len(session.steps)}.\n{describe(session, product)}")
         return 0

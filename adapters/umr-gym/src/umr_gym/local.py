@@ -134,7 +134,7 @@ async def run_job(args) -> None:
         config["direct_prompt_version"] = 2
     if job.exists():
         if not args.resume:
-            raise SystemExit(f"{job} exists; job names are unique (instruction.md, Section 9); --resume continues it")
+            raise SystemExit(f"{job} exists; job names are unique; --resume continues it")
         # Concurrency, timeouts, the endpoint's address, the spelling of the jobs directory and the task selection may
         # change on resume: a job can move to another host or port with the same served model, and several clients
         # can share one job on disjoint task lists (never the same task at once). What shapes a trial must not.
