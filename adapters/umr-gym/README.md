@@ -65,7 +65,7 @@ Flags beyond the required `--output-dir`, `--limit`, `--overwrite` and `--task-i
 
 The tasks are agent-agnostic: `instruction.md` documents the `umr` command, so any Harbor agent with a
 shell (Terminus-2, mini-swe-agent, Codex) can run them. This package adds two external agents
-(`BaseAgent`: the loop stays outside the sandbox, which keeps `no-network` and lets a trainer see the tokens):
+(`BaseAgent`: the loop stays outside the sandbox, which keeps `no-network`):
 
 | Agent | Import path | Harness |
 |---|---|---|
@@ -88,7 +88,7 @@ env -u E2B_API_KEY uv run harbor run -p ../../datasets/umr-gym-pilot -a umr_gym.
 
 **Without a sandbox.** `python -m umr_gym.local run` plays the same episode loop on the same task
 directories, but runs `umr` and the verifier from the project venv in a work directory per trial. The
-model still gets only the `umr` tools, so this is safe on the training host and needs no E2B or Docker.
+model still gets only the `umr` tools, so this is safe on the host and needs no E2B or Docker.
 `python -m umr_gym.local replay <harbor-job>` re-executes every tool call of a Harbor job locally and
 checks that each observation and the final reward are identical (`parity.json`).
 
